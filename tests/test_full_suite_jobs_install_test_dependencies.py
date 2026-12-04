@@ -97,7 +97,7 @@ def test_every_full_suite_job_installs_collection_time_dev_packages():
     needed = _collection_time_dev_packages()
     missing = []
     for job, installs in _full_suite_jobs():
-        for package, (spec, test_file) in sorted(needed.items()):
+        for spec, test_file in sorted(needed.values()):
             if not any(spec in line for line in installs):
                 missing.append(
                     "%s runs pytest tests/ without installing %r (imported by %s)"

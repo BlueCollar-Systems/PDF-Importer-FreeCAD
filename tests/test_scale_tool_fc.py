@@ -174,6 +174,100 @@ def _extent(pic):
                                        b.x + pic.XSize / 2, b.y + pic.YSize / 2))
 
 
+# ── parse_dimension_mm ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("text,expected_mm", [
+    # Fractions with inch/foot quote suffixes (must check quotes before stripping)
+    ('3/4"', 19.05),
+    ('1/2"', 12.7),
+    ('3/8"', 9.525),
+    ("1/2'", 152.4),
+    ("1/4'", 76.2),
+    ('3/4 "', 19.05),
+    ("1 / 2 '", 152.4),
+    ("3/4\u201d", 19.05),
+    ("3/4\u2033", 19.05),
+    ("1/2\u2019", 152.4),
+    ("1/2\u2032", 152.4),
+    # Mixed numbers with inch/foot quote suffixes
+    ('1 1/2"', 38.1),
+    ('3 3/4"', 95.25),
+    ("2 1/2'", 762.0),
+    ("1 1/4'", 381.0),
+    ("1 1/2\u201d", 38.1),
+    ("2 1/2\u2019", 762.0),
+    # Existing feet-inches, metric, imperial, and bare-number formats
+    ("1'-4", 406.4),
+    ('5\'-6"', 1676.4),
+    ('5\'-6 1/2"', 1689.1),
+    ("5'-6 1/2", 1689.1),
+    ('5\' 6 1/2"', 1689.1),
+    ("5ft 6in", 1676.4),
+    ("406.4 mm", 406.4),
+    ("4.92 in", 4.92 * 25.4),
+    ("120", 120.0),
+    ("3/8", 0.375),
+    ("1 1/2", 1.5),
+    ("1 1/2 in", 38.1),
+    ("3 3/4 ft", 3.75 * 304.8),
+    ("1/2 in", 12.7),
+    ("1/2 ft", 152.4),
+    ("10 cm", 100.0),
+    ("2 m", 2000.0),
+    ("1 yd", 914.4),
+    ('10"', 254.0),
+    ("10'", 3048.0),
+    ("10 foot", 3048.0),
+    ("406.4 MM", 406.4),
+    ("4.92 IN", 4.92 * 25.4),
+    ("2 FT", 609.6),
+    ('0/4"', 0.0),
+    ("  406.4 mm  ", 406.4),
+])
+def test_parse_dimension_mm(tool, text, expected_mm):
+    assert tool.parse_dimension_mm(text) == pytest.approx(expected_mm)
+
+
+@pytest.mark.parametrize("text", [
+    '1/0"',
+    "1/0'",
+    "1/0",
+    "1/0 in",
+    '1\'-2 1/0"',
+    "1'-2 1/0",
+    '5\' 1/0"',
+    "1 1/0 in",
+    '1 1/0"',
+    "2 1/0'",
+    "1 1/0",
+])
+def test_parse_dimension_mm_rejects_zero_denominator_with_value_error(tool, text):
+    with pytest.raises(ValueError, match="Zero denominator"):
+        tool.parse_dimension_mm(text)
+
+
+@pytest.mark.parametrize("text", [
+    "10 foo",
+    "1/2 xyz",
+    "1 1/2 bar",
+    "120 px",
+    "10''",
+    '10""',
+    '3/4"in',
+    '1 1/2in"',
+])
+def test_parse_dimension_mm_rejects_unknown_units(tool, text):
+    with pytest.raises(ValueError, match="Unknown unit"):
+        tool.parse_dimension_mm(text)
+
+
+@pytest.mark.parametrize("text", ["", "   ", "abc", "nan", "inf", "-inf"])
+def test_parse_dimension_mm_rejects_invalid_strings(tool, text):
+    with pytest.raises(ValueError):
+        tool.parse_dimension_mm(text)
+
+
 # ── parse_drawing_scale ─────────────────────────────────────────────────
 
 

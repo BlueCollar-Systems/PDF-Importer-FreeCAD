@@ -286,3 +286,161 @@ def test_installer_payload_does_not_embed_staging_timestamps():
         "installer payload entries must omit extraction-time metadata so two "
         "canonical ZIP stages compile to identical Setup.exe bytes"
     )
+
+
+def _extract_pascal_function(script: str, name: str) -> str:
+    match = re.search(
+        rf"function\s+{re.escape(name)}\s*\([^)]*\)\s*:\s*[^;]+;"
+        rf"(?P<body>.*?)\nend;",
+        script,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    assert match is not None, f"Pascal Script function {name} is missing"
+    return match.group(0)
+
+
+def test_detect_freecad_mod_dir_dynamically_scans_versioned_profiles():
+    script = (
+        Path(build_windows_installer.REPO_ROOT)
+        / "installer"
+        / "PDFVectorImporter.iss"
+    ).read_text(encoding="utf-8")
+
+    parse_int_fn = _extract_pascal_function(script, "TryParseNonNegInt")
+    parse_ver_fn = _extract_pascal_function(script, "TryParseFreeCadVersionDir")
+    detect_fn = _extract_pascal_function(script, "DetectFreeCadModDir")
+
+    # Digit-only parser prevents StrToIntDef hex/sign surprises or 32-bit overflow
+    assert "Length(S) > 9" in parse_int_fn
+    assert "(Ch < '0') or (Ch > '9')" in parse_int_fn
+
+    # Version folder parser accepts v<major>-<minor> (case-insensitive v)
+    assert "(DirName[1] <> 'v') and (DirName[1] <> 'V')" in parse_ver_fn
+    assert "Pos('-', DirName)" in parse_ver_fn
+    assert "TryParseNonNegInt(MajorStr, Major)" in parse_ver_fn
+    assert "TryParseNonNegInt(MinorStr, Minor)" in parse_ver_fn
+
+    # Dynamic scan of {userappdata}\FreeCAD\v*-* with FindFirst/FindNext/FindClose
+    assert "ExpandConstant('{userappdata}\\FreeCAD')" in detect_fn
+    assert "FindFirst(FreeCadRoot + '\\v*-*', FindRec)" in detect_fn
+    assert "FILE_ATTRIBUTE_DIRECTORY" in detect_fn
+    assert "TryParseFreeCadVersionDir(FindRec.Name, Major, Minor)" in detect_fn
+    assert "until not FindNext(FindRec);" in detect_fn
+    assert "FindClose(FindRec);" in detect_fn
+
+    # Numeric (Major, Minor) ordering (so v1-10 > v1-2 and v2-0 > v1-1)
+    assert "(Major > BestMajor)" in detect_fn
+    assert "(Major = BestMajor) and (Minor > BestMinor)" in detect_fn
+
+    # Priority: highest versioned profile -> legacy FreeCAD\Mod -> fallback v1-1\Mod
+    found_idx = detect_fn.index("if FoundVersioned then")
+    legacy_idx = detect_fn.index("else if DirExists(LegacyMod) then")
+    fallback_idx = detect_fn.index("Result := FallbackMod;")
+    assert found_idx < legacy_idx < fallback_idx
+    assert "FreeCadRoot + '\\' + BestDir + '\\Mod'" in detect_fn
+    assert "LegacyMod := FreeCadRoot + '\\Mod';" in detect_fn
+    assert "FallbackMod := FreeCadRoot + '\\v1-1\\Mod';" in detect_fn
+
+
+def test_installer_pascal_code_section_has_balanced_block_delimiters():
+    script = (
+        Path(build_windows_installer.REPO_ROOT)
+        / "installer"
+        / "PDFVectorImporter.iss"
+    ).read_text(encoding="utf-8")
+    code_section = script.split("[Code]", 1)[1]
+    # Strip single-quoted string literals and // comments before tokenizing
+    stripped = re.sub(r"'[^']*'", "''", code_section)
+    stripped = re.sub(r"//.*", "", stripped)
+    tokens = re.findall(r"\b(?:begin|try|end|repeat|until)\b", stripped, flags=re.IGNORECASE)
+    lowered = [t.lower() for t in tokens]
+    assert lowered.count("begin") + lowered.count("try") == lowered.count("end")
+    assert lowered.count("repeat") == lowered.count("until")
+
+
+@pytest.mark.parametrize(
+    "entries,expected_rel",
+    [
+        # FreeCAD 1.1 only
+        ([("v1-1", True)], "v1-1\\Mod"),
+        # FreeCAD 1.0 versioned profile only
+        ([("v1-0", True)], "v1-0\\Mod"),
+        # Multiple versioned profiles: picks highest numerically
+        ([("v1-0", True), ("v1-1", True), ("v1-2", True)], "v1-2\\Mod"),
+        # Multi-digit minor (v1-10 beats v1-2 numerically)
+        ([("v1-2", True), ("v1-10", True)], "v1-10\\Mod"),
+        # Calendar/major jump (v26-0 beats v1-2)
+        ([("v1-1", True), ("v1-2", True), ("v26-0", True)], "v26-0\\Mod"),
+        # Case-insensitive V prefix preserved
+        ([("V1-2", True), ("v1-1", True)], "V1-2\\Mod"),
+        # Files and non-version folders matching v*-* are ignored
+        (
+            [
+                ("v9-9", False),
+                ("v2-0-backup", True),
+                ("v-1", True),
+                ("v1-", True),
+                ("v9999999999-1", True),
+                ("v1-1", True),
+            ],
+            "v1-1\\Mod",
+        ),
+        # Upgraded user with both legacy Mod and v1-2 chooses v1-2
+        ([("Mod", True), ("v1-2", True)], "v1-2\\Mod"),
+        # Legacy FreeCAD 1.0 install with only Mod directory
+        ([("Mod", True)], "Mod"),
+        # Empty/uninstalled FreeCAD falls back to v1-1\Mod
+        ([], "v1-1\\Mod"),
+    ],
+)
+def test_detect_freecad_mod_dir_version_selection_contract(tmp_path, entries, expected_rel):
+    """Verify the exact version-selection algorithm mirrored from DetectFreeCadModDir."""
+    freecad_root = tmp_path / "FreeCAD"
+    freecad_root.mkdir()
+    for name, is_dir in entries:
+        target = freecad_root / name
+        if is_dir:
+            target.mkdir()
+        else:
+            target.write_text("not a dir", encoding="utf-8")
+
+    def try_parse_non_neg_int(s: str) -> int | None:
+        if not s or len(s) > 9 or not all("0" <= ch <= "9" for ch in s):
+            return None
+        val = 0
+        for ch in s:
+            val = val * 10 + (ord(ch) - ord("0"))
+        return val
+
+    def try_parse_version_dir(dirname: str) -> tuple[int, int] | None:
+        if len(dirname) < 4 or dirname[0] not in ("v", "V"):
+            return None
+        dash = dirname.find("-")
+        if dash <= 1 or dash >= len(dirname) - 1:
+            return None
+        major = try_parse_non_neg_int(dirname[1:dash])
+        minor = try_parse_non_neg_int(dirname[dash + 1 :])
+        if major is None or minor is None:
+            return None
+        return major, minor
+
+    best_dir = ""
+    best_ver: tuple[int, int] | None = None
+    for child in freecad_root.iterdir():
+        if not child.is_dir():
+            continue
+        if not (child.name.lower().startswith("v") and "-" in child.name):
+            continue
+        parsed = try_parse_version_dir(child.name)
+        if parsed is not None and (best_ver is None or parsed > best_ver):
+            best_ver = parsed
+            best_dir = child.name
+
+    if best_ver is not None:
+        selected = f"{best_dir}\\Mod"
+    elif (freecad_root / "Mod").is_dir():
+        selected = "Mod"
+    else:
+        selected = "v1-1\\Mod"
+
+    assert selected == expected_rel

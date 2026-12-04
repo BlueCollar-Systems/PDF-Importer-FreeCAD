@@ -141,9 +141,10 @@ def convert_cff_to_otf(cff_bytes: bytes, family_hint: str = "Embedded PDF Font")
     if "head" in builder.font:
         # FontBuilder otherwise stamps the current second, producing a new
         # content-addressed cache file on identical imports. Use fontTools'
-        # lower bound for a valid OpenType timestamp (1970-01-01) so readers
-        # do not reinterpret a zero value as a Unix timestamp.
-        deterministic_timestamp = 0x7C259DC0
+        # lower bound for a valid OpenType timestamp (1970-01-01 00:00:00 UTC,
+        # 2082844800s after 1904-01-01) so readers and newer fontTools do not
+        # reinterpret the value as a Unix timestamp.
+        deterministic_timestamp = 0x7C25B080
         builder.font["head"].created = deterministic_timestamp
         builder.font["head"].modified = deterministic_timestamp
     builder.font.recalcTimestamp = False

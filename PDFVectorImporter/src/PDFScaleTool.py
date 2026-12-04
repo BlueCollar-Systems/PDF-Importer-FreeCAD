@@ -90,14 +90,37 @@ _RE_FT_DASH = re.compile(
     re.VERBOSE)
 
 
+def _parse_fraction(num_str: str, den_str: str) -> float:
+    """Parse numerator/denominator strings into a float, rejecting zero denominators."""
+    den = int(den_str)
+    if den == 0:
+        raise ValueError(f"Zero denominator in fraction: '{num_str}/{den_str}'")
+    return int(num_str) / den
+
+
+def _unit_factor_mm(raw_unit: str) -> float:
+    """Resolve a unit suffix (or empty string for bare mm) to its mm multiplier."""
+    token = (raw_unit or "").strip()
+    if not token:
+        return 1.0
+    if token == "'":
+        return 304.8
+    if token == '"':
+        return 25.4
+    factor = _UNIT_MM.get(token.lower())
+    if factor is None:
+        raise ValueError(f"Unknown unit: '{token}'")
+    return factor
+
+
 def parse_dimension_mm(text: str) -> float:
     """Parse a dimension string into millimeters.
 
     Parse order (most specific first):
       1. Feet-inches compound:  5'-6"  5' 6 1/2"  5ft 6in
       2. Feet-dash shorthand:   1'-4   5'-6 1/2
-      3. Mixed number + unit:   1 1/2 in   3 3/4 ft
-      4. Fraction + unit:       1/2 in   3/8
+      3. Mixed number + unit:   1 1/2 in   1 1/2"   3 3/4 ft   2 1/2'
+      4. Fraction + unit:       1/2 in   3/4"   1/2'   3/8
       5. Decimal + unit:        406.4 mm   4.92 in   120
       6. Bare number → mm
     """
@@ -105,17 +128,24 @@ def parse_dimension_mm(text: str) -> float:
     if not text:
         raise ValueError("Empty dimension")
 
-    # Normalize curly quotes and dashes
-    text = text.replace('\u2019', "'").replace('\u201D', '"')
-    text = text.replace('\u2013', '-').replace('\u2014', '-')
+    # Normalize curly quotes, primes, and dashes
+    text = (
+        text.replace('\u2019', "'")
+        .replace('\u2032', "'")
+        .replace('\u201C', '"')
+        .replace('\u201D', '"')
+        .replace('\u2033', '"')
+        .replace('\u2013', '-')
+        .replace('\u2014', '-')
+    )
 
     # 1. Feet-inches compound:  5'-6"  5' 6 1/2"  5ft 6in
     m = _RE_FT_IN.match(text)
     if m:
         ft = float(m.group(1))
         inches = float(m.group(2) or 0)
-        if m.group(3) and m.group(4):
-            inches += int(m.group(3)) / int(m.group(4))
+        if m.group(3) is not None and m.group(4) is not None:
+            inches += _parse_fraction(m.group(3), m.group(4))
         return (ft * 12.0 + inches) * 25.4
 
     # 2. Feet-dash shorthand:  1'-4   5'-6 1/2
@@ -123,46 +153,40 @@ def parse_dimension_mm(text: str) -> float:
     if m:
         ft = float(m.group(1))
         inches = float(m.group(2))
-        if m.group(3) and m.group(4):
-            inches += int(m.group(3)) / int(m.group(4))
+        if m.group(3) is not None and m.group(4) is not None:
+            inches += _parse_fraction(m.group(3), m.group(4))
         return (ft * 12.0 + inches) * 25.4
 
-    # 3. Mixed number + unit:  1 1/2 in   3 3/4 ft
+    # 3. Mixed number + unit:  1 1/2 in   1 1/2"   3 3/4 ft   2 1/2'
     m = _RE_MIXED.match(text)
     if m:
         whole = float(m.group(1))
-        frac = int(m.group(2)) / int(m.group(3))
-        unit = (m.group(4) or "").strip().strip("'\"").lower()
-        factor = _UNIT_MM.get(unit, 1.0)
+        frac = _parse_fraction(m.group(2), m.group(3))
+        factor = _unit_factor_mm(m.group(4) or "")
         return (whole + frac) * factor
 
-    # 4. Fraction + unit:  1/2 in   3/8
+    # 4. Fraction + unit:  1/2 in   3/4"   1/2'   3/8
     m = _RE_FRAC.match(text)
     if m:
-        frac = int(m.group(1)) / int(m.group(2))
-        unit = (m.group(3) or "").strip().strip("'\"").lower()
-        factor = _UNIT_MM.get(unit, 1.0)
+        frac = _parse_fraction(m.group(1), m.group(2))
+        factor = _unit_factor_mm(m.group(3) or "")
         return frac * factor
 
     # 5. Decimal + unit:  406.4 mm   4.92 in   120
     m = _RE_DECIMAL.match(text)
     if m:
         value = float(m.group(1))
-        unit = (m.group(2) or "").strip().strip("'\"").lower()
-        # Handle ' and " as unit suffixes directly from input
-        raw_unit = (m.group(2) or "").strip()
-        if raw_unit == "'":
-            return value * 304.8
-        if raw_unit == '"':
-            return value * 25.4
-        factor = _UNIT_MM.get(unit, 1.0)
+        factor = _unit_factor_mm(m.group(2) or "")
         return value * factor
 
     # 6. Bare number fallback → mm
     try:
-        return float(text)
+        value = float(text)
     except ValueError:
         raise ValueError(f"Cannot parse dimension: '{text}'") from None
+    if not math.isfinite(value):
+        raise ValueError(f"Cannot parse dimension: '{text}'")
+    return value
 
 
 # ──────────────────────────────────────────────────────────────────────

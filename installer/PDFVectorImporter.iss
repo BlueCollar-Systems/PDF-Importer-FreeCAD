@@ -160,20 +160,100 @@ begin
   end;
 end;
 
+function TryParseNonNegInt(const S: string; var Value: Integer): Boolean;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := False;
+  Value := 0;
+  if (Length(S) = 0) or (Length(S) > 9) then
+    Exit;
+
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if (Ch < '0') or (Ch > '9') then
+      Exit;
+    Value := Value * 10 + (Ord(Ch) - Ord('0'));
+  end;
+
+  Result := True;
+end;
+
+function TryParseFreeCadVersionDir(const DirName: string; var Major, Minor: Integer): Boolean;
+var
+  DashPos: Integer;
+  MajorStr, MinorStr: string;
+begin
+  Result := False;
+  Major := 0;
+  Minor := 0;
+
+  if Length(DirName) < 4 then
+    Exit;
+  if (DirName[1] <> 'v') and (DirName[1] <> 'V') then
+    Exit;
+
+  DashPos := Pos('-', DirName);
+  if (DashPos <= 2) or (DashPos >= Length(DirName)) then
+    Exit;
+
+  MajorStr := Copy(DirName, 2, DashPos - 2);
+  MinorStr := Copy(DirName, DashPos + 1, Length(DirName) - DashPos);
+
+  if not TryParseNonNegInt(MajorStr, Major) then
+    Exit;
+  if not TryParseNonNegInt(MinorStr, Minor) then
+    Exit;
+
+  Result := True;
+end;
+
 function DetectFreeCadModDir(): string;
 var
-  UserAppData, V11Mod, LegacyMod: string;
+  FreeCadRoot, LegacyMod, FallbackMod, BestDir: string;
+  FindRec: TFindRec;
+  Major, Minor, BestMajor, BestMinor: Integer;
+  FoundVersioned: Boolean;
 begin
-  UserAppData := ExpandConstant('{userappdata}');
-  V11Mod := UserAppData + '\FreeCAD\v1-1\Mod';
-  LegacyMod := UserAppData + '\FreeCAD\Mod';
+  FreeCadRoot := ExpandConstant('{userappdata}\FreeCAD');
+  LegacyMod := FreeCadRoot + '\Mod';
+  FallbackMod := FreeCadRoot + '\v1-1\Mod';
+  BestDir := '';
+  BestMajor := -1;
+  BestMinor := -1;
+  FoundVersioned := False;
 
-  if DirExists(V11Mod) then
-    Result := V11Mod
+  if FindFirst(FreeCadRoot + '\v*-*', FindRec) then
+  begin
+    try
+      repeat
+        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+           TryParseFreeCadVersionDir(FindRec.Name, Major, Minor) then
+        begin
+          if (not FoundVersioned) or
+             (Major > BestMajor) or
+             ((Major = BestMajor) and (Minor > BestMinor)) then
+          begin
+            FoundVersioned := True;
+            BestMajor := Major;
+            BestMinor := Minor;
+            BestDir := FindRec.Name;
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+
+  if FoundVersioned then
+    Result := FreeCadRoot + '\' + BestDir + '\Mod'
   else if DirExists(LegacyMod) then
     Result := LegacyMod
   else
-    Result := V11Mod;
+    Result := FallbackMod;
 end;
 
 function EnsureRealDirectory(const Path: string): Boolean;

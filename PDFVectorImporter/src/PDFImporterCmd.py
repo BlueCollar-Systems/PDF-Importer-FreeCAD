@@ -346,8 +346,15 @@ def _pages_text(pages):
 
 
 def _degrade_sentences(extra):
-    """One plain sentence per *_items_degraded block that has items in it."""
+    """One plain sentence per *_items_degraded block that has items in it.
+
+    A damaged PDF that had to be repaired to open comes first: the import went
+    ahead, but part of the drawing may be missing from every page.
+    """
     sentences = []
+    repair_note = str(extra.get("pdf_repair_note") or "").strip()
+    if repair_note:
+        sentences.append(repair_note)
     text = extra.get("text_items_degraded")
     if isinstance(text, dict) and int(text.get("total", 0) or 0) > 0:
         total = int(text.get("total", 0) or 0)

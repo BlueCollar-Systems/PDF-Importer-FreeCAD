@@ -300,6 +300,28 @@ def test_finished_import_with_a_picture_left_out_says_so(ui):
     assert len(warning_boxes()) == 1
 
 
+def test_finished_import_from_a_repaired_pdf_shows_the_damaged_pdf_warning(ui, monkeypatch):
+    """A cut-off PDF MuPDF repaired is imported, but the box says parts may be missing."""
+    from pdfcadcore.import_report import build_import_report
+    from test_damaged_and_locked_pdfs_fc import DAMAGED_SENTENCE, truncated_drawing_pdf
+
+    pdf = truncated_drawing_pdf(ui.tmp)
+    report = build_import_report(host_app="freecad", pdf_path=str(pdf), pages=1, primitive_count=12)
+    report_path = ui.tmp / "user" / "PDF Import Reports" / "D042_import_report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report.write_json(str(report_path))
+    successful_core(monkeypatch, report.extra, str(report_path))
+    accepted_dialog(ui.command, pdf, options(), monkeypatch)
+
+    ui.command.ImportPDFVectorCommand().Activated()
+
+    boxes = warning_boxes()
+    assert len(boxes) == 1
+    assert boxes[0][3].startswith("Imported 1 page. " + DAMAGED_SENTENCE)
+    assert str(report_path) in boxes[0][3]
+    assert any(DAMAGED_SENTENCE in line for line in ui.console["warning"])
+
+
 def test_clean_import_shows_no_box(ui, monkeypatch):
     extra = {"scale_crosscheck": {"level": "warn", "reasons": ["no_scale_detected"],
                                   "banner": "Check scale"}}

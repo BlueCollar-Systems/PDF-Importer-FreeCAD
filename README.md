@@ -341,7 +341,8 @@ Evidence levels:
 
 | Limitation | Details |
 |-----------|---------|
-| Encrypted PDFs | Password-protected PDFs must be unlocked before import |
+| Password-locked PDFs | A PDF that needs a password to open must be saved as an unlocked copy in a PDF reader first. A PDF with only an owner (permissions) password imports normally |
+| Damaged PDFs | A damaged or cut-off PDF that PyMuPDF can repair is imported with a warning that parts of the drawing may be missing |
 | Compression filters | Decoding is delegated to PyMuPDF. Malformed or non-standard compressed object streams may fail to parse |
 | Raster-only scans | Pure raster PDFs produce no vector geometry |
 | Clipped/XObject-heavy PDFs | Complex clip stacks and deeply nested form XObjects can produce partial geometry |
@@ -376,7 +377,7 @@ The report carries `extra.resolved_scale` when a scale is detected.
 
 ## Bad-PDF open gate
 
-FreeCAD refuses bad PDFs at open time (**fail closed**). SketchUp uses the same user-facing messages but may proceed on rare gate-internal errors (**fail open**). Compare `fallback.reason` per host rather than assuming identical refusal behavior.
+FreeCAD refuses empty, non-PDF and password-locked PDFs at open time (**fail closed**). A damaged PDF that PyMuPDF can repair is imported with a warning instead (`extra.pdf_repaired` in the import report), because many repaired files are complete. SketchUp uses the same user-facing messages but may proceed on rare gate-internal errors (**fail open**). Compare `fallback.reason` per host rather than assuming identical refusal behavior.
 
 ## License
 

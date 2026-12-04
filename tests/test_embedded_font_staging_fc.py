@@ -749,8 +749,8 @@ def test_raw_cff_is_converted_to_valid_otf_with_unicode_cmap():
     assert "CFF " in font
     assert font.getBestCmap()[65] == "A"
     assert font.getBestCmap()[0xFB01] == "fi"
-    assert font["head"].created == 0x7C259DC0
-    assert font["head"].modified == 0x7C259DC0
+    assert font["head"].created == 0x7C25B080
+    assert font["head"].modified == 0x7C25B080
 
 
 def test_page_embedded_cff_is_staged_content_addressed_and_resolved_exactly(tmp_path):

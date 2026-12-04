@@ -157,7 +157,17 @@ Each import can emit `import_report.json` (`bcs.import_report/1.1`) with `extra.
 
 ## Bad-PDF open gate
 
-FreeCAD refuses encrypted, non-PDF, and truncated files at open time (**fail closed**).
+FreeCAD refuses empty, non-PDF, and password-locked files at open time (**fail closed**).
+A PDF that needs a password to open gets this message: open it in a PDF reader, save an
+unlocked copy, then import that copy. A PDF with only an owner (permissions) password opens
+without one, so it imports normally.
+
+A damaged or cut-off (truncated) PDF is **not** refused when PyMuPDF can repair it: it
+imports, and FreeCAD shows a warning that parts of the drawing may be missing. The import
+report records `extra.pdf_repaired` and `extra.pdf_repair_note` and counts it in
+`result.warnings`. Check the result against the PDF, or re-save the PDF from the program
+that made it.
+
 SketchUp shows the same messages but may **fail open** if the gate check itself errors.
 Message parity is intentional; detection parity is not complete across hosts.
 

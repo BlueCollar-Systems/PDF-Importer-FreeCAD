@@ -46,6 +46,7 @@ const
 
 var
   ResolvedInstallDir: string;
+  ExtraInstalledDirs: TArrayOfString;
 
 function CreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode: DWORD;
   lpSecurityAttributes: Integer; dwCreationDisposition, dwFlagsAndAttributes: DWORD;
@@ -60,7 +61,7 @@ function CloseHandle(hObject: THandle): LongBool;
   external 'CloseHandle@kernel32.dll stdcall setuponly';
 
 function GetFileAttributesW(lpFileName: String): Integer;
-  external 'GetFileAttributesW@kernel32.dll stdcall setuponly';
+  external 'GetFileAttributesW@kernel32.dll stdcall';
 
 function StripExtendedPathPrefix(const Path: string): string;
 begin
@@ -256,6 +257,192 @@ begin
     Result := FallbackMod;
 end;
 
+function CollectAdditionalFreeCadModDirs(const PrimaryModDir: string): TArrayOfString;
+var
+  FreeCadRoot, LegacyMod, CandidateMod, Tmp: string;
+  FindRec: TFindRec;
+  Major, Minor, Count, I, J: Integer;
+begin
+  SetArrayLength(Result, 0);
+  Count := 0;
+  FreeCadRoot := ExpandConstant('{userappdata}\FreeCAD');
+  LegacyMod := FreeCadRoot + '\Mod';
+
+  if FindFirst(FreeCadRoot + '\v*-*', FindRec) then
+  begin
+    try
+      repeat
+        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+           TryParseFreeCadVersionDir(FindRec.Name, Major, Minor) then
+        begin
+          CandidateMod := FreeCadRoot + '\' + FindRec.Name + '\Mod';
+          if CompareText(CandidateMod, PrimaryModDir) <> 0 then
+          begin
+            SetArrayLength(Result, Count + 1);
+            Result[Count] := CandidateMod;
+            Count := Count + 1;
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+
+  if DirExists(LegacyMod) and (CompareText(LegacyMod, PrimaryModDir) <> 0) then
+  begin
+    SetArrayLength(Result, Count + 1);
+    Result[Count] := LegacyMod;
+    Count := Count + 1;
+  end;
+
+  // Deterministic ordering for Ready page and completion summary.
+  for I := 0 to Count - 2 do
+  begin
+    for J := I + 1 to Count - 1 do
+    begin
+      if CompareText(Result[I], Result[J]) > 0 then
+      begin
+        Tmp := Result[I];
+        Result[I] := Result[J];
+        Result[J] := Tmp;
+      end;
+    end;
+  end;
+end;
+
+function HasReparsePointUpToFreeCadRoot(const Path: string): Boolean;
+var
+  Current, FreeCadRoot: string;
+begin
+  Result := False;
+  FreeCadRoot := ExpandConstant('{userappdata}\FreeCAD');
+  Current := Path;
+
+  while (CompareText(Current, FreeCadRoot) <> 0) and (Length(Current) > 3) do
+  begin
+    if DirExists(Current) and IsReparsePoint(Current) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Current := ExtractFileDir(Current);
+  end;
+end;
+
+function CopyDirectoryTreeSafe(const SrcDir, DstDir: string): Boolean;
+var
+  FindRec: TFindRec;
+  SrcPath, DstPath: string;
+begin
+  Result := True;
+  if not ForceDirectories(DstDir) then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  if FindFirst(SrcDir + '\*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        begin
+          SrcPath := SrcDir + '\' + FindRec.Name;
+          DstPath := DstDir + '\' + FindRec.Name;
+          if not IsReparsePoint(SrcPath) then
+          begin
+            if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+            begin
+              if not CopyDirectoryTreeSafe(SrcPath, DstPath) then
+                Result := False;
+            end
+            else
+            begin
+              if not FileCopy(SrcPath, DstPath, False) then
+                Result := False;
+            end;
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+function ExtraInstallRecordPath(): string;
+begin
+  Result := ExpandConstant('{userappdata}\BlueCollar Systems\PDF Vector Importer Installer\extra_install_dirs.txt');
+end;
+
+procedure SyncAdditionalFreeCadInstallDirs();
+var
+  PrimaryModDir, PrimaryAppDir, RealPrimaryDir, ExtraModDir, ExtraInstallDir, RealExtraDir: string;
+  ExtraMods: TArrayOfString;
+  I, SyncedCount: Integer;
+  CanUseDir: Boolean;
+begin
+  SetArrayLength(ExtraInstalledDirs, 0);
+  SyncedCount := 0;
+  PrimaryModDir := DetectFreeCadModDir();
+  PrimaryAppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  RealPrimaryDir := RemoveBackslashUnlessRoot(ResolveRealPath(PrimaryAppDir));
+  ExtraMods := CollectAdditionalFreeCadModDirs(PrimaryModDir);
+
+  for I := 0 to GetArrayLength(ExtraMods) - 1 do
+  begin
+    ExtraModDir := ExtraMods[I];
+    ExtraInstallDir := ExtraModDir + '\PDFVectorImporter';
+    if CompareText(ExtraInstallDir, PrimaryAppDir) <> 0 then
+    begin
+      if WizardSilent then
+        CanUseDir := not HasReparsePointUpToFreeCadRoot(ExtraInstallDir)
+      else
+        CanUseDir := ClearReparsePointsUpToFreeCadRoot(ExtraInstallDir);
+
+      if CanUseDir and ForceDirectories(ExtraInstallDir) then
+      begin
+        RealExtraDir := RemoveBackslashUnlessRoot(ResolveRealPath(ExtraInstallDir));
+        if RealExtraDir = '' then
+          RealExtraDir := ExtraInstallDir;
+        if (CompareText(RealExtraDir, PrimaryAppDir) <> 0) and
+           (CompareText(RealExtraDir, RealPrimaryDir) <> 0) and
+           (CompareText(ExtractFileName(ExtraInstallDir), 'PDFVectorImporter') = 0) and
+           (not HasReparsePointUpToFreeCadRoot(ExtraInstallDir)) then
+        begin
+          DelTree(ExtraInstallDir, True, True, True);
+          if CopyDirectoryTreeSafe(PrimaryAppDir, ExtraInstallDir) then
+          begin
+            SetArrayLength(ExtraInstalledDirs, SyncedCount + 1);
+            ExtraInstalledDirs[SyncedCount] := ExtraInstallDir;
+            SyncedCount := SyncedCount + 1;
+          end;
+        end;
+      end;
+    end;
+  end;
+
+  if SyncedCount > 0 then
+  begin
+    ForceDirectories(ExtractFileDir(ExtraInstallRecordPath()));
+    SaveStringsToFile(ExtraInstallRecordPath(), ExtraInstalledDirs, False);
+  end
+  else if FileExists(ExtraInstallRecordPath()) then
+  begin
+    DeleteFile(ExtraInstallRecordPath());
+  end;
+end;
+
+function FormatInstalledTargetList(const PrimaryDir: string; const ExtraDirs: TArrayOfString): string;
+var
+  I: Integer;
+begin
+  Result := PrimaryDir;
+  for I := 0 to GetArrayLength(ExtraDirs) - 1 do
+    Result := Result + #13#10 + ExtraDirs[I];
+end;
+
 function EnsureRealDirectory(const Path: string): Boolean;
 begin
   Result := True;
@@ -345,14 +532,71 @@ begin
     WizardForm.DirEdit.Text := ResolvedInstallDir;
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  PrimaryModDir, PrimaryAppDir, Targets: string;
+  ExtraMods: TArrayOfString;
+  I: Integer;
 begin
+  Result := '';
+  if MemoUserInfoInfo <> '' then
+    Result := Result + MemoUserInfoInfo + NewLine + NewLine;
+  PrimaryModDir := DetectFreeCadModDir();
+  PrimaryAppDir := WizardDirValue;
+  if PrimaryAppDir = '' then
+    PrimaryAppDir := PrimaryModDir + '\PDFVectorImporter';
+  ExtraMods := CollectAdditionalFreeCadModDirs(PrimaryModDir);
+  Targets := Space + PrimaryAppDir;
+  for I := 0 to GetArrayLength(ExtraMods) - 1 do
+    Targets := Targets + NewLine + Space + ExtraMods[I] + '\PDFVectorImporter';
+  Result := Result + 'FreeCAD install folder(s):' + NewLine + Targets;
+  if MemoTasksInfo <> '' then
+    Result := Result + NewLine + NewLine + MemoTasksInfo;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  InstalledSummary: string;
+begin
+  if CurStep = ssPostInstall then
+    SyncAdditionalFreeCadInstallDirs();
+
   if (CurStep = ssPostInstall) and (not WizardSilent) then
   begin
+    InstalledSummary := FormatInstalledTargetList(ExpandConstant('{app}'), ExtraInstalledDirs);
     MsgBox(
-      'PDF Vector Importer was installed to:' + #13#10 + ExpandConstant('{app}') + #13#10#13#10 +
+      'PDF Vector Importer was installed to:' + #13#10 + InstalledSummary + #13#10#13#10 +
       'Restart FreeCAD. This installer includes offline PyMuPDF plus exact CPython 3.10 and 3.11 fontTools runtimes under src\lib.',
       mbInformation, MB_OK
     );
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  RecordPath, FreeCadPrefix, TargetDir: string;
+  SavedDirs: TArrayOfString;
+  I: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RecordPath := ExtraInstallRecordPath();
+    if FileExists(RecordPath) and LoadStringsFromFile(RecordPath, SavedDirs) then
+    begin
+      FreeCadPrefix := ExpandConstant('{userappdata}\FreeCAD\');
+      for I := 0 to GetArrayLength(SavedDirs) - 1 do
+      begin
+        TargetDir := SavedDirs[I];
+        if (Length(TargetDir) > Length(FreeCadPrefix)) and
+           (CompareText(Copy(TargetDir, 1, Length(FreeCadPrefix)), FreeCadPrefix) = 0) and
+           (CompareText(ExtractFileName(TargetDir), 'PDFVectorImporter') = 0) and
+           DirExists(TargetDir) and (not HasReparsePointUpToFreeCadRoot(TargetDir)) then
+        begin
+          DelTree(TargetDir, True, True, True);
+        end;
+      end;
+      DeleteFile(RecordPath);
+    end;
   end;
 end;

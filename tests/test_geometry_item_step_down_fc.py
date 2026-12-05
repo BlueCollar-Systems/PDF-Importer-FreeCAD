@@ -69,8 +69,20 @@ def near_gap_row(seqno=8):
 def open_bow_tie_fill(seqno=7, fill=(0.9, 0.1, 0.1)):
     # "100 250 m 200 330 l 200 250 l 100 330 l h f" as PyMuPDF gives it: an
     # explicit line back to the start and closePath False. It crosses itself,
-    # so the importer cannot prove its fill boundary, and it is not closed.
+    # so the importer cannot prove its fill boundary. It does return to its
+    # start, so PDF's implicit fill closure makes it a closed fill boundary.
     corners = [(100, 10), (160, 60), (160, 10), (100, 60), (100, 10)]
+    return {"type": "f", "level": 0, "seqno": seqno, "rect": core.fitz.Rect(100, 10, 160, 60),
+            "fill": fill, "fill_opacity": 1.0, "even_odd": False, "closePath": False,
+            "items": [("l", core.fitz.Point(*a), core.fitz.Point(*b))
+                      for a, b in zip(corners, corners[1:], strict=False)]}
+
+
+def open_hooked_fill(seqno=7, fill=(0.9, 0.1, 0.1)):
+    # A bow tie whose last line runs back to one of its own corners instead of
+    # its start: no source proof applies, and it ends away from its start, so
+    # its fill boundary is genuinely open here.
+    corners = [(100, 10), (160, 60), (160, 10), (100, 60), (160, 60)]
     return {"type": "f", "level": 0, "seqno": seqno, "rect": core.fitz.Rect(100, 10, 160, 60),
             "fill": fill, "fill_opacity": 1.0, "even_odd": False, "closePath": False,
             "items": [("l", core.fitz.Point(*a), core.fitz.Point(*b))
@@ -288,13 +300,15 @@ def test_an_open_fill_keeps_its_line_and_is_listed_as_not_painted(host, monkeypa
     # PR #97: a fill whose boundary is not closed is no longer forced into a
     # face (that always failed); its line is delivered as itself. The fill is
     # still not painted, so it is listed like any other stepped-down item.
+    # (A boundary that returns to its start is closed for its fill: see the
+    # bow-tie tests below and test_fill_implicit_closure_fc.py.)
     styles = []
     monkeypatch.setattr(core, "_apply_style", lambda obj, stroke, fill, width, dashes, opts, **_kw:
                         styles.append((obj.Name, stroke, fill)))
     changes = {"hatch_to_faces": True}
     if batch_size is not None:
         changes["compound_batch_size"] = batch_size
-    document, opts, group = fixture.import_page([open_bow_tie_fill(), plain_row(seqno=4)],
+    document, opts, group = fixture.import_page([open_hooked_fill(), plain_row(seqno=4)],
                                                 fixture.options(**changes))
     assert group is not None
     assert not document.named("Face") and not document.named("StepDownOutline")
@@ -309,6 +323,144 @@ def test_an_open_fill_keeps_its_line_and_is_listed_as_not_painted(host, monkeypa
     assert (line.Name, None, (0.9, 0.1, 0.1)) in styles               # drawn in the fill colour
     warning, = [text for text in host["warning"] if "drawing item" in text]
     assert "fill, drawing order 7" in warning and "drawn as plain lines instead" in warning
+
+
+def _refuse_self_crossing_face(monkeypatch):
+    def face(_wire):
+        raise RuntimeError("synthetic refusal of a self-crossing face")
+    monkeypatch.setattr(core.Part, "Face", face, raising=False)
+
+
+def test_a_self_crossing_fill_nothing_can_paint_keeps_its_line_and_is_listed(host, monkeypatch):
+    # The bow tie returns to its start, so it is a closed fill boundary. OCC
+    # refuses a self-crossing face; when the winding-rule route cannot build
+    # it either (this fake host has no plane splitter), it steps down as ever.
+    _refuse_self_crossing_face(monkeypatch)
+    document, opts, group = fixture.import_page([open_bow_tie_fill(), plain_row(seqno=4)],
+                                                fixture.options(hatch_to_faces=True, compound_batch_size=0))
+    assert group is not None and not document.named("WindingRuleFill")
+    entry, = opts._report_extra["geometry_items_degraded"]["items"]
+    assert (entry["kind"], entry["delivered"], entry["source_paint_order"]) == ("fill", "outline", 7)
+    assert "not paintable by its fill rule either" in entry["reason"]
+    assert "winding_rule_fills" not in opts._report_extra
+
+
+@pytest.mark.parametrize("kind", ["f", "fs"])
+def test_a_self_crossing_fill_is_painted_by_its_fill_rule_and_keeps_its_own_stroke(host, monkeypatch, kind):
+    _refuse_self_crossing_face(monkeypatch)
+    import PDFWindingFill
+
+    seen = {}
+
+    def painted(edges, even_odd, part, vector, cancel, budget_s):
+        seen.update(edges=list(edges), even_odd=even_odd, budget_s=budget_s)
+        region = SimpleNamespace(isNull=lambda: False, isValid=lambda: True, Area=1500.0, Faces=[1, 2])
+        return region, {"schema": "bcs.freecad.winding-rule-fill/1",
+                        "policy": "paint_self_crossing_boundary_by_fill_rule", "fill_rule": "nonzero",
+                        "boundary_edge_count": len(seen["edges"]), "arrangement_cell_count": 3,
+                        "painted_cell_count": 2, "cell_winding_histogram": {"-1": 1, "0": 1, "1": 1},
+                        "unsampled_sliver_cells": 0, "unsampled_sliver_area": 0.0,
+                        "implicit_closing_segment": False, "native_area": 1500.0,
+                        "delivery": "outline_faces"}, ""
+
+    monkeypatch.setattr(PDFWindingFill, "try_painted_region", painted)
+    styles = []
+    monkeypatch.setattr(core, "_apply_style", lambda obj, stroke, fill, width, dashes, opts, **_kw:
+                        styles.append((obj.Name, stroke, fill, width)))
+    row = open_bow_tie_fill()
+    if kind == "fs":
+        row.update(type="fs", color=(0.0, 0.0, 1.0), width=1.0)
+    document, opts, group = fixture.import_page([row, plain_row(seqno=4)],
+                                                fixture.options(hatch_to_faces=True, compound_batch_size=0))
+    assert opts._report_extra.get("geometry_items_degraded") is None
+    fill_obj, = document.named("WindingRuleFill")
+    assert fill_obj in group.Group or any(fill_obj in g.Group for g in group.Group if hasattr(g, "Group"))
+    assert seen["even_odd"] is False and len(seen["edges"]) == 4
+    assert seen["budget_s"] == core.WINDING_FILL_ITEM_SECONDS
+    assert (fill_obj.Name, None, (0.9, 0.1, 0.1), None) in styles      # fill only
+    record, = opts._report_extra["winding_rule_fills"]
+    assert (record["page"], record["source_paint_order"], record["created_entity_id"]) == (1, 7, fill_obj.Name)
+    blue = [obj for obj in document.named("Wire")
+            if any(name == obj.Name and stroke == (0.0, 0.0, 1.0) for name, stroke, _f, _w in styles)]
+    if kind == "fs":
+        # The original four edges stay the stroke: no closing edge, no cell outline.
+        stroke, = blue
+        assert len(stroke.Shape.edges) == 4
+        assert (stroke.Name, (0.0, 0.0, 1.0), None, 1.0) in styles
+    else:
+        assert not blue
+
+
+def test_a_self_crossing_fill_over_its_time_budget_steps_down_and_the_page_survives(host, monkeypatch):
+    # Every reading of the winding fill's clock is 100 s later than the last,
+    # so the boundary is over its 20 s budget before any host geometry is built.
+    _refuse_self_crossing_face(monkeypatch)
+    import PDFWindingFill
+
+    ticks = iter(range(0, 10 ** 6, 100))
+    monkeypatch.setattr(PDFWindingFill, "_clock", lambda: float(next(ticks)))
+    document, opts, group = fixture.import_page([open_bow_tie_fill(), plain_row(seqno=4)],
+                                                fixture.options(hatch_to_faces=True, compound_batch_size=0))
+    assert group is not None and not document.named("WindingRuleFill")
+    entry, = opts._report_extra["geometry_items_degraded"]["items"]
+    assert (entry["kind"], entry["delivered"], entry["source_paint_order"]) == ("fill", "outline", 7)
+    assert "winding fill budget exceeded" in entry["reason"] and "over 20 s" in entry["reason"]
+    assert entry["created_entity_ids"] and document.named("StepDownOutline")
+    assert "winding_rule_fills" not in opts._report_extra
+    assert len(document.named("Wire")) == 1                             # the next item on the page
+
+
+def test_when_the_page_budget_is_used_up_the_fill_steps_down_without_trying(host, monkeypatch):
+    _refuse_self_crossing_face(monkeypatch)
+    import PDFWindingFill
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("the winding fill must not run without budget")
+
+    monkeypatch.setattr(PDFWindingFill, "try_painted_region", never)
+    monkeypatch.setattr(core, "WINDING_FILL_PAGE_SECONDS", 0.0)
+    document, opts, group = fixture.import_page([open_bow_tie_fill(), plain_row(seqno=4)],
+                                                fixture.options(hatch_to_faces=True, compound_batch_size=0))
+    assert group is not None and not document.named("WindingRuleFill")
+    entry, = opts._report_extra["geometry_items_degraded"]["items"]
+    assert entry["delivered"] == "outline"
+    assert "winding fill budget exceeded" in entry["reason"] and "used up" in entry["reason"]
+
+
+def test_each_fill_gets_the_smaller_of_its_own_budget_and_what_the_page_has_left(host, monkeypatch):
+    _refuse_self_crossing_face(monkeypatch)
+    import PDFWindingFill
+
+    budgets = []
+    clock = [1000.0]
+
+    def slow_refusal(edges, even_odd, part, vector, cancel, budget_s):
+        budgets.append(budget_s)
+        clock[0] += 25.0                       # each attempt costs 25 s of page time
+        return None, None, "synthetic refusal"
+
+    monkeypatch.setattr(PDFWindingFill, "try_painted_region", slow_refusal)
+    monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
+    rows = [open_bow_tie_fill(seqno=seq) for seq in (7, 8, 9, 10)] + [plain_row(seqno=4)]
+    document, opts, group = fixture.import_page(rows, fixture.options(hatch_to_faces=True, compound_batch_size=0))
+    # 60 s per page: 20, 20, then 10 left (after 50 s spent), then nothing.
+    assert budgets == [20.0, 20.0, 10.0]
+    reasons = [item["reason"] for item in opts._report_extra["geometry_items_degraded"]["items"]]
+    assert len(reasons) == 4 and "used up" in reasons[-1] and group is not None
+
+
+def test_a_winding_rule_fill_is_shown_shaded_so_its_cell_edges_never_read_as_a_stroke():
+    from test_source_fill_boundary_fc import Object
+
+    class View:
+        DisplayMode = "Flat Lines"
+
+    obj = Object("WindingRuleFill", "Part::Feature")
+    obj.ViewObject = View()
+    obj.Shape = SimpleNamespace(Faces=[], Solids=[])
+    obj.PDFWindingRuleFillJSON = json.dumps({"policy": "paint_self_crossing_boundary_by_fill_rule"})
+    core._apply_style(obj, None, (0.9, 0.1, 0.1), None, None, core.ImportOptions())
+    assert obj.ViewObject.DisplayMode == "Shaded"
 
 
 # (3) a quadrilateral with a NaN corner

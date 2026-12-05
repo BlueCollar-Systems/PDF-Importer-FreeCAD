@@ -328,6 +328,26 @@ def _subpath_break(current_end, segment_start, subpath_origin):
     return True, closed
 
 
+def _fill_subpath_returns_to_start(fill_rgb, sub_edges, current_end, subpath_origin) -> bool:
+    """A filled subpath whose last point is its first is closed for the fill.
+
+    PDF's f, F, f*, B and B* operators fill every subpath as if it were
+    closed (ISO 32000-1, 8.5.3.3); only S/s and the stroke half of B/b
+    depend on an explicit closepath. Exporters often end a curve-only
+    boundary exactly at its start without ``h``. That subpath needs no
+    closing edge, so filling it changes nothing about its stroke: no edge is
+    added, and a stroke-only path is never considered here. A filled subpath
+    that does not return to its start is not closed here either, because a
+    closing edge would then be drawn as part of its stroke.
+    """
+    if fill_rgb is None or not sub_edges or current_end is None or subpath_origin is None:
+        return False
+    try:
+        return _len2d(current_end, subpath_origin) <= CLOSE_TOL
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _pts_closed(pts: List["Vector"], tol: float = CLOSE_TOL) -> bool:
     return len(pts) > 2 and _len2d(pts[0], pts[-1]) <= tol
 
@@ -2936,6 +2956,66 @@ def _make_shape_obj(edges: List, closed: bool, make_face: bool, fc_doc=None):
     return obj
 
 
+# Wall-clock budgets for painting self-crossing fills by their fill rule. One
+# item may take WINDING_FILL_ITEM_SECONDS; all such items on one page together
+# WINDING_FILL_PAGE_SECONDS. Past either, the item steps down exactly as it
+# did before (outline plus a reported item, "winding fill budget exceeded")
+# and the page continues: one hard boundary must never cost the page its
+# import timeout.
+WINDING_FILL_ITEM_SECONDS = 20.0
+WINDING_FILL_PAGE_SECONDS = 60.0
+
+
+def _make_winding_fill_obj(edges: List, even_odd: bool, fc_doc, face_failure, cancel=lambda: False,
+                           budget_s=None):
+    """A closed fill OCC could not face, painted by its own fill rule.
+
+    Returns ``(obj, receipt)``. When the painted cells cannot be proved and
+    built within ``budget_s`` seconds, the original face failure is raised
+    again (with the reason), so the item steps down exactly as it did before.
+    """
+    try:
+        from .PDFWindingFill import BUDGET_REASON, try_painted_region
+    except ImportError:
+        from PDFWindingFill import BUDGET_REASON, try_painted_region
+    if budget_s is not None and not budget_s > 0:
+        raise DrawingGeometryFailure(
+            "%s; not paintable by its fill rule either: %s: this page's %g s for such fills is used up"
+            % (face_failure, BUDGET_REASON, WINDING_FILL_PAGE_SECONDS)) from face_failure
+    region, receipt, reason = try_painted_region(edges, even_odd, Part, Vector, cancel, budget_s)
+    if region is None:
+        raise DrawingGeometryFailure(
+            "%s; not paintable by its fill rule either: %s" % (face_failure, reason)) from face_failure
+    doc = fc_doc or FreeCAD.ActiveDocument
+    obj = doc.addObject("Part::Feature", "WindingRuleFill")
+    try:
+        obj.Shape = region
+        _require_valid_drawing_shape(obj.Shape, "stored winding-rule fill")
+        obj.addProperty("App::PropertyString", "PDFWindingRuleFillJSON", "PDF Source")
+        obj.PDFWindingRuleFillJSON = json.dumps(receipt, sort_keys=True)
+    except (DrawingGeometryFailure, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        _discard_host_objects(doc, [obj])
+        if isinstance(exc, DrawingGeometryFailure):
+            raise
+        raise DrawingGeometryFailure("Winding-rule fill could not be stored") from exc
+    return obj, receipt
+
+
+def _record_winding_rule_fill(opts: ImportOptions, page_num: int, path_group, obj, receipt) -> None:
+    """List a self-crossing fill painted by its fill rule (delivered, not degraded)."""
+    report_extra = getattr(opts, "_report_extra", None)
+    if not isinstance(report_extra, dict):
+        report_extra = opts._report_extra = {}
+    block = report_extra.setdefault("winding_rule_fills", [])
+    block.append(dict(
+        {key: receipt[key] for key in (
+            "policy", "fill_rule", "boundary_edge_count", "arrangement_cell_count",
+            "painted_cell_count", "cell_winding_histogram", "unsampled_sliver_cells",
+            "unsampled_sliver_area", "implicit_closing_segment", "native_area", "delivery")},
+        page=int(page_num), source_paint_order=_finite_json(path_group.get("seqno")),
+        created_entity_id=str(getattr(obj, "Name", "") or "")))
+
+
 def _discard_host_objects(doc, objects, parent=None) -> List[str]:
     """Remove only owned item objects and prove absence before any step-down.
 
@@ -3307,12 +3387,15 @@ def _apply_style(
             if stroke_rgb is None:
                 try:
                     proof = json.loads(getattr(obj, "PDFSourceFillBoundaryJSON", "{}"))
-                    if proof.get("policy") in {
+                    winding_fill = bool(getattr(obj, "PDFWindingRuleFillJSON", ""))
+                    if winding_fill or proof.get("policy") in {
                             "close_connected_pdf_fill", "retain_exact_closed_pdf_fill"}:
                         # This face boundary is fill only; any genuine source
                         # stroke is a separate styled object, including caps.
                         # Persisted provenance also applies this on GUI reopen.
-                        display_kind = ("implicit fill" if proof["policy"] == "close_connected_pdf_fill"
+                        # A winding-rule fill's cell edges are never a stroke.
+                        display_kind = ("winding-rule fill" if winding_fill
+                                        else "implicit fill" if proof["policy"] == "close_connected_pdf_fill"
                                         else "fill-only")
                         try:
                             vo.DisplayMode = "Shaded"
@@ -13441,6 +13524,9 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             obj.addProperty("App::PropertyString", "PDFOpaqueRectSourceJSON", "PDF Source")
             obj.PDFOpaqueRectSourceJSON = json.dumps(rect_order_by_seq[source_order], sort_keys=True)
 
+    # Seconds left on this page for painting self-crossing fills by their rule.
+    winding_fill_page_left = [WINDING_FILL_PAGE_SECONDS]
+
     # ── Heavy-page detection ──
     # When a page has a huge number of drawing groups or path operations,
     # automatically engage
@@ -14150,8 +14236,10 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                 flush_sub(True)
             # else: unknown command — silently skip
 
-        # Flush any remaining sub-path
-        flush_sub(close_path)
+        # Flush any remaining sub-path. A PDF fill closes every subpath
+        # implicitly; only the stroke depends on the explicit close flag.
+        flush_sub(close_path or _fill_subpath_returns_to_start(
+            fill_rgb, sub_edges, current_pt, subpath_origin))
 
         # Post-process: detect polyline arcs and replace with true Part::Arc.
         # On heavy pages, guard arc fitting — only attempt on candidate chains
@@ -14225,16 +14313,34 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                 # nothing half-built behind before it steps down.
                 owned = []
                 owned_counted = 0
+                winding_receipt = None
                 try:
-                    obj = _make_shape_obj(edges, False if source_fill_proof is not None else is_closed,
-                                          make_face=want_face, fc_doc=fc_doc)
+                    try:
+                        obj = _make_shape_obj(edges, False if source_fill_proof is not None else is_closed,
+                                              make_face=want_face, fc_doc=fc_doc)
+                    except DrawingGeometryFailure as face_failure:
+                        # A closed fill boundary that crosses or retraces
+                        # itself has no valid OCC face, but PDF still paints
+                        # it by its fill rule. Anything else steps down.
+                        if not (want_face and is_closed and source_fill_proof is None
+                                and fill_rgb is not None
+                                and type(path_group.get("even_odd")) is bool):
+                            raise
+                        winding_started = time.monotonic()
+                        try:
+                            obj, winding_receipt = _make_winding_fill_obj(
+                                edges, path_group["even_odd"], fc_doc, face_failure, _progress_check_cancel,
+                                budget_s=min(WINDING_FILL_ITEM_SECONDS, winding_fill_page_left[0]))
+                        finally:
+                            winding_fill_page_left[0] -= time.monotonic() - winding_started
                     if obj is not None:
                         owned.append(obj)
                         if source_fill_proof is not None:
                             _attach_source_fill_boundary(obj, source_fill_proof, page_num, page_h,
                                                          opts, scale, pdf_path)
                         _bind_image_order_stroke(obj, path_group.get("seqno"))
-                        fill_only_boundary = (source_fill_proof is not None
+                        fill_only_boundary = winding_receipt is not None or (
+                            source_fill_proof is not None
                             and source_fill_proof["policy"] in {
                                 "close_connected_pdf_fill", "retain_exact_closed_pdf_fill"})
                         _apply_style(obj, None if fill_only_boundary else stroke_rgb, fill_rgb,
@@ -14242,6 +14348,16 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                         parent.addObject(obj)
                         obj_count += 1
                         owned_counted += 1
+                        if winding_receipt is not None and stroke_rgb is not None:
+                            # The painted cells' outline is not the source
+                            # path. The original edges stay the stroke, closed
+                            # exactly as an ordinary stroke of this subpath.
+                            stroke_obj = _make_shape_obj(edges, is_closed, False, fc_doc)
+                            owned.append(stroke_obj)
+                            _apply_style(stroke_obj, stroke_rgb, None, width, dashes, opts)
+                            parent.addObject(stroke_obj)
+                            obj_count += 1
+                            owned_counted += 1
                         if source_open_stroke_edges is not None:
                             stroke_obj = _make_shape_obj(source_open_stroke_edges, False, False, fc_doc)
                             owned.append(stroke_obj)
@@ -14256,13 +14372,14 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                             face_area = float(getattr(obj.Shape, "Area", 0.0) or 0.0)
                         except (AttributeError, TypeError, ValueError):
                             face_area = 0.0
-                        if not compound_fill_delivered and not compound_step_down and _model3d_should_extrude(
+                        if (not compound_fill_delivered and not compound_step_down
+                                and winding_receipt is None and _model3d_should_extrude(
                             opts,
                             is_closed=is_closed,
                             fill=fill,
                             face_area=abs(face_area),
                             page_area=page_area_units,
-                        ):
+                        )):
                             solid = _make_model3d_obj(edges, fc_doc=fc_doc)
                             if solid is not None and _extrude_model3d_obj(solid, opts):
                                 _apply_style(solid, stroke_rgb, fill_rgb, width, dashes, opts)
@@ -14277,6 +14394,8 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                         item_degrade, kind, exc, edges, is_closed, parent,
                         stroke_rgb, fill_rgb, width, dashes)
                 else:
+                    if winding_receipt is not None:
+                        _record_winding_rule_fill(opts, page_num, path_group, obj, winding_receipt)
                     if compound_step_down and obj is not None:
                         item_degrade["created"].append(obj.Name)
                     if open_fill_unpainted and obj is not None:

@@ -15,6 +15,14 @@ import PDFOpaqueRectOrderProof as proof
 import PDFOpaqueRectOrder as consumer
 
 
+def test_malformed_svg_text_declines_the_rectangle_order_proof():
+    svg = '<svg><path d="M0 0H10V10H0Z" fill="#ffffff"/><text>&#x14;</text></svg>'
+    assert proof._svg_rects(svg) == []
+    declined = []
+    assert proof._svg_rects(svg, declined) == []
+    assert [row["reason"] for row in declined] == ["source_svg_not_well_formed_xml"]
+
+
 def test_svg_rectangle_unique_clip_identity_keeps_full_containment_proof():
     svg = (
         '<svg><defs><clipPath id="c"><path d="M0 0H100V100H0Z"/>'
@@ -125,6 +133,64 @@ def test_partial_translucent_or_unknown_later_overlap_is_not_reordered(kwargs):
     doc, page = source(**kwargs)
     assert proof.plan_opaque_rectangles(page, "a" * 64) == []
     doc.close()
+
+
+def test_page_with_unreadable_text_svg_declines_rectangle_order_without_raising():
+    import xml.etree.ElementTree as ET
+    from test_image_paint_order_fc import _control_character_text
+
+    doc, page = source()
+    # Elsewhere on the page, away from the rectangle the proof would certify.
+    _control_character_text(doc, page, 200, 180)
+    with pytest.raises(ET.ParseError):
+        ET.fromstring(page.get_svg_image(text_as_path=False))
+    declined = []
+    assert proof.plan_opaque_rectangles(page, "a" * 64, declined=declined) == []
+    assert [row["reason"] for row in declined] == ["source_svg_not_well_formed_xml"]
+    # Without the unreadable text the same page is certified, so only the
+    # optional proof was declined; the rectangle and its text remain on the page.
+    assert len(proof.plan_opaque_rectangles(source()[1], "a" * 64)) == 1
+    assert "CODE COMPLIANCE" in page.get_text()
+    doc.close()
+
+
+def test_core_records_a_declined_optional_proof_as_a_note_not_a_degrade():
+    import PDFImporterCore as core
+
+    opts = core.ImportOptions()
+    core._record_optional_analysis_declined(opts, 3, "opaque_rectangle_paint_order", [])
+    assert not (getattr(opts, "_report_extra", None) or {}).get("optional_analysis_declined")
+    reason = dict(reason="source_svg_not_well_formed_xml", detail="line 1, column 2")
+    core._record_optional_analysis_declined(opts, 3, "opaque_rectangle_paint_order", [reason])
+    core._record_optional_analysis_declined(opts, 3, "image_paint_order", [reason])
+    block = opts._report_extra["optional_analysis_declined"]
+    assert [(row["page"], row["analysis"], row["reason"]) for row in block] == [
+        (3, "opaque_rectangle_paint_order", "source_svg_not_well_formed_xml"),
+        (3, "image_paint_order", "source_svg_not_well_formed_xml"),
+    ]
+    assert all("every page item imported" in row["delivery"] for row in block)
+    assert "geometry_items_degraded" not in opts._report_extra
+    assert "text_items_degraded" not in opts._report_extra
+    note = core._optional_analysis_note(opts._report_extra)
+    assert "page(s) 3 " in note and "every item was still imported" in note
+    assert core._optional_analysis_note({}) == ""
+
+
+def test_written_report_carries_the_declined_proof_note_without_a_warning(tmp_path):
+    import PDFImporterCore as core
+
+    opts = core.ImportOptions(import_mode="vector")
+    reason = dict(reason="source_svg_not_well_formed_xml", detail="line 1, column 2")
+    core._record_optional_analysis_declined(opts, 3, "opaque_rectangle_paint_order", [reason])
+    path = tmp_path / "fictional_import_report.json"
+    core.write_import_report(pdf_path=str(tmp_path / "fictional.pdf"), output_path=str(path),
+                             opts=opts, pages_imported=1, total_pages=1, primitive_count=4)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    extra = report["extra"]
+    assert extra["optional_analysis_declined"][0]["page"] == 3
+    assert extra["optional_analysis_note"] in extra["human_summary"]
+    assert report["result"]["warnings"] == 0
+    assert report["fallback"]["used"] is False
 
 
 def test_trace_partition_does_not_merge_or_drop_multiline_source_spans():

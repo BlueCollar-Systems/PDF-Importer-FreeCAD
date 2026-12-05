@@ -10,7 +10,6 @@ import hashlib
 import json
 import math
 import re
-import xml.etree.ElementTree as ET
 
 try:
     from .PDFImagePaintOrderProof import (
@@ -25,6 +24,7 @@ try:
         _clip_quad,
         _neutral,
         _source_group_declarations,
+        _source_svg_root,
     )
     from .PDFPaintProof import _RECT, _rgb
     from .PDFGlyphFill import _intersects as _segments_intersect, _on
@@ -41,6 +41,7 @@ except ImportError:
         _clip_quad,
         _neutral,
         _source_group_declarations,
+        _source_svg_root,
     )
     from PDFPaintProof import _RECT, _rgb
     from PDFGlyphFill import _intersects as _segments_intersect, _on
@@ -182,12 +183,15 @@ def _source_path_row(raw, order, kind):
     return None
 
 
-def _svg_rects(svg):
+def _svg_rects(svg, declined=None):
     # The proof understands one page viewport and unambiguous local clips;
     # external/document CSS must not silently override these paint attributes.
     if re.search(r"<\?xml-stylesheet(?:\s|\?>)", svg):
         return []
-    root = ET.fromstring(svg)
+    # A source SVG that is not well-formed XML has no proof: decline, never raise.
+    root = _source_svg_root(svg, declined)
+    if root is None:
+        return []
     if root.tag.rsplit("}", 1)[-1] != "svg" or not _neutral(
         root, {"version", "width", "height", "viewBox", "opacity"}
     ):
@@ -299,7 +303,12 @@ def _svg_rects(svg):
     return result
 
 
-def plan_opaque_rectangles(page, source_sha256):
+def plan_opaque_rectangles(page, source_sha256, declined=None):
+    """Proved opaque rectangles followed only by owned text on one page.
+
+    ``declined`` (optional list) receives the reason when the page's source
+    SVG cannot be read; the result is then empty, as for any unproved page.
+    """
     if re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
         raise ValueError("Invalid source rectangle identity")
     if int(page.rotation) or tuple(page.rect)[:2] != (0.0, 0.0):
@@ -309,7 +318,7 @@ def plan_opaque_rectangles(page, source_sha256):
     except ValueError:
         return []
     svg = page.get_svg_image(text_as_path=False)
-    proofs = _svg_rects(svg)
+    proofs = _svg_rects(svg, declined)
     drawings = page.get_drawings()
     raw = {row["seqno"]: row for row in drawings}
     log = [(kind, _box(box)) for kind, box in page.get_bboxlog()]

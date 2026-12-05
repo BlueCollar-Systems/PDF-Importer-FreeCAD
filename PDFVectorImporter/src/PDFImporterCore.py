@@ -971,6 +971,47 @@ def _record_clip_fill_issues(opts: ImportOptions, page_num: int, issues, step: i
             block["issues_truncated"] = True
 
 
+def _record_optional_analysis_declined(
+        opts: ImportOptions, page_num: int, analysis: str, declined) -> None:
+    """Note an optional source proof that declined its input on one page.
+
+    These proofs only refine display order. Declining one delivers every item
+    of the page exactly as an import without that proof would, so it is a
+    note, not a degraded item. It lives in ``_report_extra`` so a rolled-back
+    or cancelled page takes its note with it.
+    """
+    declined = list(declined or ())
+    if not declined:
+        return
+    report_extra = getattr(opts, "_report_extra", None)
+    if not isinstance(report_extra, dict):
+        report_extra = opts._report_extra = {}
+    block = report_extra.setdefault("optional_analysis_declined", [])
+    for reason in declined:
+        entry = {"page": int(page_num), "analysis": str(analysis)}
+        entry.update({str(key): str(value) for key, value in dict(reason).items()})
+        entry["delivery"] = "every page item imported; this display-order refinement not applied"
+        block.append(entry)
+        _warn(
+            f"Page {page_num}: optional {analysis.replace('_', ' ')} check skipped "
+            f"({entry.get('reason', 'declined')}); every item on the page is still imported."
+        )
+
+
+def _optional_analysis_note(extra: Dict[str, Any]) -> str:
+    """One summary sentence for declined optional proofs; '' when none."""
+    block = extra.get("optional_analysis_declined") or []
+    pages = sorted({int(entry.get("page")) for entry in block
+                    if isinstance(entry, dict) and entry.get("page") is not None})
+    if not pages:
+        return ""
+    return (
+        "Optional paint-order checks were skipped on page(s) %s because the PDF "
+        "renderer's page SVG was unreadable; every item was still imported "
+        "(see optional_analysis_declined)" % ", ".join(str(page) for page in pages)
+    )
+
+
 def _host_clip_fill_issue(path_group, error: BaseException, superseded=()) -> Dict[str, Any]:
     """Issue record for a compound clip fill this host could not build.
 
@@ -2185,6 +2226,10 @@ def write_import_report(
     if picture_degrade_warnings:
         fallback_used = True
         fallback_reason = fallback_reason or "picture_items_degraded"
+    # A declined optional proof left nothing out: a note, not a warning.
+    optional_analysis_note = _optional_analysis_note(extra)
+    if optional_analysis_note:
+        extra["optional_analysis_note"] = optional_analysis_note
 
     report = build_import_report(
         host_app="freecad",
@@ -2266,7 +2311,7 @@ def write_import_report(
         ]
 
     if (host_font_summary["note"] or text_degrade_note or geometry_degrade_note
-            or picture_degrade_note or control_only_report):
+            or picture_degrade_note or optional_analysis_note or control_only_report):
         # The shared core overwrites extra["font_substitution_note"] from its
         # PDF audit inside build_import_report, so the host note is appended
         # here and the human summary is rebuilt to carry it.
@@ -2294,6 +2339,8 @@ def write_import_report(
             summary = "%s %s." % (summary.rstrip(), geometry_degrade_note.rstrip("."))
         if picture_degrade_note:
             summary = "%s %s." % (summary.rstrip(), picture_degrade_note.rstrip("."))
+        if optional_analysis_note:
+            summary = "%s %s." % (summary.rstrip(), optional_analysis_note.rstrip("."))
         report.extra["human_summary"] = summary
         for host_font_warning in host_font_summary["console_warnings"]:
             _warn(host_font_warning)
@@ -13459,9 +13506,12 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             from PDFOpaqueRectOrderProof import plan_opaque_rectangles
         if _pdf_file_sha256(pdf_path) != source_sha:
             raise ValueError("Original PDF changed before rectangle-order source proof")
-        rect_order_plans = plan_opaque_rectangles(page, source_sha)
+        rect_order_declined = []
+        rect_order_plans = plan_opaque_rectangles(page, source_sha, declined=rect_order_declined)
         if _pdf_file_sha256(pdf_path) != source_sha:
             raise ValueError("Original PDF changed during rectangle-order source proof")
+        _record_optional_analysis_declined(
+            opts, page_num, "opaque_rectangle_paint_order", rect_order_declined)
     rect_order_by_seq = {plan["source_draw_order"]: plan for plan in rect_order_plans}
     image_order_plans = []
     if not opts.ignore_images and not placed_full_page_raster_background and n_images:
@@ -13472,11 +13522,14 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
         source_sha = str(getattr(opts, "_pdf_sha256", "") or _pdf_file_sha256(pdf_path))
         if _pdf_file_sha256(pdf_path) != source_sha:
             raise ValueError("Original PDF changed before image-order source proof")
-        image_order_plans = plan_opaque_images(page, fitz, source_sha)
+        image_order_declined = []
+        image_order_plans = plan_opaque_images(page, fitz, source_sha, declined=image_order_declined)
         if not opts.import_text or opts.text_mode == "none":
             image_order_plans = [plan for plan in image_order_plans if not plan["later_text"]]
         if _pdf_file_sha256(pdf_path) != source_sha:
             raise ValueError("Original PDF changed during image-order source proof")
+        _record_optional_analysis_declined(
+            opts, page_num, "image_paint_order", image_order_declined)
     opts._current_image_order_plans = image_order_plans
     image_order_strokes = {spec["source_draw_order"]: spec for plan in image_order_plans
                            for spec in plan["later_strokes"].values()}

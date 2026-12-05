@@ -57,9 +57,14 @@ def _svg_filtered_glyph_sources(svg: str) -> list:
     """Find painted filter inputs whose glyph uses are absent from body uses.
 
     This requests a second renderer of the same immutable PDF; it never
-    expands a filter graph or certifies omitted paint as delivered.
+    expands a filter graph or certifies omitted paint as delivered. An SVG
+    that is not well-formed XML is a ValueError (declined representation),
+    never a ParseError (a SyntaxError the narrower text handlers miss).
     """
-    root = ET.fromstring(svg)
+    try:
+        root = ET.fromstring(svg)
+    except ET.ParseError as exc:
+        raise ValueError("source glyph SVG is not well-formed XML: %s" % exc) from exc
     ids = {}
     for node in root.iter():
         identity = node.get("id")

@@ -415,7 +415,16 @@ def placement_fill_rules(
     """Bind inherited SVG fill rules to actual rendered glyph occurrences."""
     if defer_errors and not with_clips:
         raise ValueError("deferred glyph paint errors require occurrence records")
-    root = ET.fromstring(svg)
+    try:
+        root = ET.fromstring(svg)
+    except ET.ParseError as exc:
+        # PyMuPDF copies source text into its glyph SVG (data-text), and a
+        # control character such as U+0014 becomes a character reference XML
+        # 1.0 forbids. ParseError is a SyntaxError, which the narrower text
+        # handlers (RuntimeError, ValueError, ...) do not catch. As a
+        # ValueError it is unsupported glyph paint like any other, so the
+        # glyph representation is declined with a stated reason.
+        raise ValueError("source glyph SVG is not well-formed XML: %s" % exc) from exc
     ids = {}
     for node in root.iter():
         if node.get("id"):

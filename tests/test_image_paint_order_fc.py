@@ -16,6 +16,57 @@ import PDFImagePaintOrder as delivery
 from fake_image_view_fc import ImageView, Translation
 
 
+def test_malformed_svg_text_declines_the_image_order_proof():
+    svg = '<svg><image width="10" height="10"/><text>&#x14;</text></svg>'
+    assert proof._svg_images(svg, fitz) == []
+    declined = []
+    assert proof._svg_images(svg, fitz, declined) == []
+    assert [row["reason"] for row in declined] == ["source_svg_not_well_formed_xml"]
+
+
+def _control_character_text(doc, page, x, y):
+    """Append text whose font maps code 20 to U+0014 (fictional, synthetic).
+
+    PyMuPDF writes that character into its text SVG as ``&#x0014;``, which
+    XML 1.0 forbids: the page's SVG is then not well-formed.
+    """
+    font = doc.get_new_xref()
+    doc.update_object(font, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica"
+                            "/Encoding<</Type/Encoding/Differences[20/uni0014]>>>>")
+    owner, key = page.xref, "Resources"
+    kind, value = doc.xref_get_key(owner, key)
+    if kind == "xref":
+        owner, key = int(value.split()[0]), ""
+    key = f"{key}/Font" if key else "Font"
+    kind, value = doc.xref_get_key(owner, key)
+    if kind == "xref":
+        doc.xref_set_key(int(value.split()[0]), "FCTL", f"{font} 0 R")
+    elif kind == "dict":
+        doc.xref_set_key(owner, f"{key}/FCTL", f"{font} 0 R")
+    else:
+        doc.xref_set_key(owner, key, f"<</FCTL {font} 0 R>>")
+    stream = doc.get_new_xref()
+    doc.update_object(stream, "<<>>")
+    doc.update_stream(stream, b"q 0 g BT /FCTL 8 Tf %d %d Td <411442> Tj ET Q" % (x, int(page.rect.height) - y))
+    refs = " ".join(f"{xref} 0 R" for xref in [*page.get_contents(), stream])
+    doc.xref_set_key(page.xref, "Contents", f"[{refs}]")
+
+
+def test_page_with_unreadable_text_svg_declines_image_order_without_raising():
+    doc, page = source()
+    _control_character_text(doc, page, 30, 90)
+    import xml.etree.ElementTree as ET
+    with pytest.raises(ET.ParseError):
+        ET.fromstring(page.get_svg_image(text_as_path=False))
+    declined = []
+    assert proof.plan_opaque_images(page, fitz, "a" * 64, declined=declined) == []
+    assert len(declined) == 1 and declined[0]["reason"] == "source_svg_not_well_formed_xml"
+    assert "invalid character" in declined[0]["detail"]
+    # The page itself is untouched: its image, stroke and text are all still there.
+    assert len(page.get_image_info()) == 1 and page.get_drawings()
+    assert "TEST" in page.get_text()
+
+
 def source(*, after="stroke"):
     doc = fitz.open()
     page = doc.new_page(width=100, height=100)

@@ -2192,21 +2192,6 @@ _SYMBOLIC_FIXTURE_TEXT = "GRID"
 _SYMBOLIC_FIXTURE_CODES = {1: "G", 2: "R", 3: "I", 4: "D"}
 _SYMBOLIC_FIXTURE_SOURCE_FONT = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf"
 
-_FREECADCMD_CANDIDATES = (
-    os.environ.get("BCS_FREECADCMD", ""),
-    r"C:\Program Files\FreeCAD 1.1\bin\FreeCADCmd.exe",
-    r"C:\Program Files\FreeCAD 1.0\bin\FreeCADCmd.exe",
-)
-
-
-def _find_freecadcmd() -> str:
-    import shutil
-
-    for candidate in _FREECADCMD_CANDIDATES:
-        if candidate and Path(candidate).is_file():
-            return candidate
-    return shutil.which("FreeCADCmd") or ""
-
 
 def _probe_env(tmp_path, user_home, **paths):
     """Hand the probe its paths through the environment, never argv.
@@ -2595,14 +2580,11 @@ with open(out_path, "w", encoding="utf-8") as handle:
 
 
 def test_gdi_symbolic_truetype_subset_delivers_native_3d_text_in_freecad(
-    tmp_path, freecad_user_home
+    tmp_path, freecadcmd, freecad_user_home
 ):
     import json
     import subprocess
 
-    freecadcmd = _find_freecadcmd()
-    if not freecadcmd:
-        pytest.skip("FreeCADCmd.exe not found - native 3D Text delivery not exercised")
     _fitz, pdf_path, font_bytes = _symbolic_fixture(tmp_path)
 
     probe_path = tmp_path / "symbolic_probe.py"

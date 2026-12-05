@@ -9,7 +9,7 @@ preserve these notices and comply with the applicable terms.
 
 - Project: PyMuPDF (bindings) over MuPDF (Artifex)
 - Bundled version: PyMuPDF 1.28.2 (shared stable-ABI payload at `PDFVectorImporter/src/lib/common/`)
-- Upstream: https://github.com/pymupdf/PyMuPDF
+- [Installed notice, versioned upstream sources and full license text](PDFVectorImporter/THIRD_PARTY_NOTICES.md)
 - License model: **AGPL-3.0-or-later OR Artifex commercial license**
   (verified in `PDFVectorImporter/src/lib/common/pymupdf-*.dist-info/METADATA`:
   "Dual Licensed - GNU AFFERO GPL 3.0 or Artifex Commercial License")

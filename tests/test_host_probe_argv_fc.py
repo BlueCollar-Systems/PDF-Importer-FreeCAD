@@ -13,6 +13,8 @@ This is a source scan, so it runs everywhere without FreeCAD.
 from __future__ import annotations
 
 import ast
+
+import pytest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -127,3 +129,25 @@ def test_probe_scripts_read_paths_from_environment_not_argv():
         "probe scripts still read sys.argv (paths must come from "
         "BCS_PROBE_OUT / BCS_PROBE_REPORT / BCS_PROBE_PDF): " + ", ".join(offenders)
     )
+
+
+def test_installed_freecadcmd_does_not_opt_in(tmp_path, monkeypatch, request):
+    (tmp_path / "FreeCADCmd").touch()
+    (tmp_path / "FreeCADCmd.exe").touch()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("BCS_FREECADCMD", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="set BCS_FREECADCMD"):
+        request.getfixturevalue("freecadcmd")
+
+
+def test_explicit_host_path_selects_that_executable(tmp_path, monkeypatch, request):
+    host = tmp_path / "FreeCADCmd"
+    host.touch()
+    monkeypatch.setenv("BCS_FREECADCMD", str(host))
+    assert request.getfixturevalue("freecadcmd") == str(host.resolve())
+
+
+def test_invalid_explicit_host_path_fails_instead_of_skipping(tmp_path, monkeypatch, request):
+    monkeypatch.setenv("BCS_FREECADCMD", str(tmp_path / "missing"))
+    with pytest.raises(pytest.fail.Exception, match="existing FreeCADCmd"):
+        request.getfixturevalue("freecadcmd")

@@ -42,6 +42,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 
     $arguments = @(
         '/PORTABLE=1',
+        '/CURRENTUSER',
         '/VERYSILENT',
         '/SUPPRESSMSGBOXES',
         '/NORESTART',

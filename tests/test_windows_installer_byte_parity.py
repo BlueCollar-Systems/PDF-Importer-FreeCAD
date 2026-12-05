@@ -213,6 +213,8 @@ def test_workflow_bootstraps_exact_toolchain_and_compares_two_builds():
     ).read_text(encoding="utf-8")
     assert "Get-AuthenticodeSignature" in install_script
     assert "source_authenticode_thumbprint" in install_script
+    assert "'/PORTABLE=1'" in install_script
+    assert "'/CURRENTUSER'" in install_script
     assert workflow.count("build_windows_installer.py") >= 2
     assert "Compare-Object" in workflow or "Get-FileHash" in workflow
     compare_at = max(workflow.index("Compare-Object") if "Compare-Object" in workflow else 0,

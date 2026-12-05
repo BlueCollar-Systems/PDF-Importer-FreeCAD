@@ -16,7 +16,7 @@ Python 3.8 and is not supported yet.
 
 | Host | Status |
 |------|--------|
-| FreeCAD 1.1.x | ✅ Tested by hand on 1.1.4 (no automated FreeCAD test yet) |
+| FreeCAD 1.1.x | ✅ Tested on 1.1.4 (desktop and headless) |
 | FreeCAD 1.0.x | ⚠️ Expected (not tested) |
 | FreeCAD 0.21.x | 0.21.2 conda Windows x64 Python 3.10: bounded native App/Part checks passed; other builds need Python 3.10+. The Python 3.8 Windows installer is not supported yet |
 | FreeCAD 26.x (calendar version numbers) | ⚠️ Not yet tested |
@@ -89,7 +89,7 @@ In FreeCAD GUI: select workbench **PDF Vector Importer** → verify toolbar **PD
 
 | FreeCAD | Python | PyMuPDF | Status |
 |---------|--------|---------|--------|
-| 1.1.x | 3.11 | 1.28.2 offline bundle | ✅ Tested by hand on 1.1.4 (no automated FreeCAD test yet) |
+| 1.1.x | 3.11 | 1.28.2 offline bundle | ✅ Tested on 1.1.4 (desktop and headless) |
 | 1.0.x | 3.11 | 1.28.2 offline bundle | ⚠️ Expected (not tested) |
 | 0.21.x | 3.10+ builds only | 1.28.2 offline bundle on 3.10 | 0.21.2 conda x64 Python 3.10 native App/Part checks passed; the separate Python 3.8 installer is not supported yet |
 | 26.x | not checked | | ⚠️ Not yet tested |

@@ -10,6 +10,18 @@ import pytest
 
 
 @pytest.fixture
+def freecadcmd():
+    """A native host is used only when the caller supplies its executable."""
+    configured = os.environ.get("BCS_FREECADCMD")
+    if not configured:
+        pytest.skip("set BCS_FREECADCMD to run real FreeCAD tests")
+    executable = Path(configured)
+    if not executable.is_file():
+        pytest.fail("BCS_FREECADCMD must point to an existing FreeCADCmd executable")
+    return str(executable.resolve())
+
+
+@pytest.fixture
 def freecad_user_home():
     """A short, private FreeCAD user folder for one real-FreeCAD probe run.
 

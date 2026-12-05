@@ -456,105 +456,68 @@ def _extract_pascal_procedure(script: str, name: str) -> str:
     return match.group(0)
 
 
-def test_installer_mirrors_all_freecad_profiles_and_reports_targets():
+def test_installer_discloses_chosen_and_other_freecad_profiles_without_extra_writes():
     script = (
         Path(build_windows_installer.REPO_ROOT)
         / "installer"
         / "PDFVectorImporter.iss"
     ).read_text(encoding="utf-8")
 
-    collect_fn = _extract_pascal_function(script, "CollectAdditionalFreeCadModDirs")
-    sync_proc = _extract_pascal_procedure(script, "SyncAdditionalFreeCadInstallDirs")
+    collect_fn = _extract_pascal_function(script, "CollectOtherFreeCadModDirs")
+    note_fn = _extract_pascal_function(script, "FormatOtherFreeCadProfilesNote")
     ready_fn = _extract_pascal_function(script, "UpdateReadyMemo")
     step_proc = _extract_pascal_procedure(script, "CurStepChanged")
-    uninstall_proc = _extract_pascal_procedure(script, "CurUninstallStepChanged")
 
-    # Collects every other versioned v*-*\Mod plus existing legacy FreeCAD\Mod
+    # Scans every other versioned v*-*\Mod plus existing legacy FreeCAD\Mod (read-only)
     assert "FindFirst(FreeCadRoot + '\\v*-*', FindRec)" in collect_fn
     assert "TryParseFreeCadVersionDir(FindRec.Name, Major, Minor)" in collect_fn
     assert "LegacyMod := FreeCadRoot + '\\Mod';" in collect_fn
-    assert "CompareText(CandidateMod, PrimaryModDir) <> 0" in collect_fn
+    assert "CompareText(RemoveBackslashUnlessRoot(CandidateMod), NormalizedChosen) <> 0" in collect_fn
 
-    # Silent installs check reparse points without showing interactive dialogs
-    assert "if WizardSilent then" in sync_proc
-    assert "HasReparsePointUpToFreeCadRoot(ExtraInstallDir)" in sync_proc
-    assert "CopyDirectoryTreeSafe(PrimaryAppDir, ExtraInstallDir)" in sync_proc
-    assert "SaveStringsToFile(ExtraInstallRecordPath(), ExtraInstalledDirs, False)" in sync_proc
+    # Clearly explains untouched profiles and how to install for an older FreeCAD version
+    assert "Other FreeCAD Mod folder(s) detected (not modified):" in note_fn
+    assert "extract the release ZIP into its Mod folder." in note_fn
 
-    # Ready page and completion message disclose every target folder
-    assert "CollectAdditionalFreeCadModDirs(PrimaryModDir)" in ready_fn
-    assert "FreeCAD install folder(s):" in ready_fn
-    assert "SyncAdditionalFreeCadInstallDirs();" in step_proc
-    assert "FormatInstalledTargetList(ExpandConstant('{app}'), ExtraInstalledDirs)" in step_proc
+    # Both the Ready page and interactive completion dialog show the chosen folder + other profiles
+    assert "FreeCAD install folder:" in ready_fn
+    assert "CollectOtherFreeCadModDirs(ChosenModDir)" in ready_fn
+    assert "FormatOtherFreeCadProfilesNote(OtherMods, Space, NewLine)" in ready_fn
+    assert "CollectOtherFreeCadModDirs(ChosenModDir)" in step_proc
+    assert "FormatOtherFreeCadProfilesNote(OtherMods, '  ', #13#10)" in step_proc
 
-    # Uninstall cleans recorded extra directories safely under {userappdata}\FreeCAD\
-    assert "LoadStringsFromFile(RecordPath, SavedDirs)" in uninstall_proc
-    assert "FreeCadPrefix := ExpandConstant('{userappdata}\\FreeCAD\\');" in uninstall_proc
-    assert "CompareText(ExtractFileName(TargetDir), 'PDFVectorImporter') = 0" in uninstall_proc
-    assert "not HasReparsePointUpToFreeCadRoot(TargetDir)" in uninstall_proc
-    assert "DelTree(TargetDir, True, True, True);" in uninstall_proc
-
-
-def test_uninstall_path_never_calls_setuponly_externals():
-    script = (
-        Path(build_windows_installer.REPO_ROOT)
-        / "installer"
-        / "PDFVectorImporter.iss"
-    ).read_text(encoding="utf-8")
-
-    # Find all external functions tagged `setuponly`
-    setuponly_fns = re.findall(
-        r"function\s+(\w+)\s*\([^)]*\)\s*:[^;]+;\s*external\s+'[^']*\bsetuponly\b[^']*';",
-        script,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    assert setuponly_fns, "expected existing setuponly external declarations"
-    assert "GetFileAttributesW" not in setuponly_fns, (
-        "GetFileAttributesW must not be setuponly because uninstall calls IsReparsePoint"
-    )
-
-    uninstall_call_tree = "\n".join(
-        [
-            _extract_pascal_procedure(script, "CurUninstallStepChanged"),
-            _extract_pascal_function(script, "ExtraInstallRecordPath"),
-            _extract_pascal_function(script, "HasReparsePointUpToFreeCadRoot"),
-            _extract_pascal_function(script, "IsReparsePoint"),
-        ]
-    )
-    for fn_name in setuponly_fns:
-        assert not re.search(rf"\b{re.escape(fn_name)}\s*\(", uninstall_call_tree, re.IGNORECASE), (
-            f"Uninstall call tree must not invoke setuponly external {fn_name}"
-        )
+    # Never runs DelTree or custom copies into other profiles (keeps Inno's single-target safety)
+    assert "DelTree(" not in script
+    assert "CopyDirectoryTree" not in script
 
 
 @pytest.mark.parametrize(
-    "entries,expected_primary,expected_additional",
+    "entries,expected_primary,expected_other",
     [
-        # User runs FreeCAD 1.1 but has a leftover v1-2 dev build folder: both receive the add-on
+        # User runs FreeCAD 1.1 with a leftover v1-2 dev build folder: v1-1\Mod is disclosed
         (
             [("v1-1", True), ("v1-2", True)],
             "v1-2\\Mod",
             ["v1-1\\Mod"],
         ),
-        # Multiple versioned folders plus legacy FreeCAD\Mod: all other Mod targets mirrored
+        # Multiple versioned folders plus legacy FreeCAD\Mod: all other Mod folders disclosed
         (
             [("Mod", True), ("v1-0", True), ("v1-1", True), ("v1-2", True)],
             "v1-2\\Mod",
             ["Mod", "v1-0\\Mod", "v1-1\\Mod"],
         ),
-        # Single versioned profile: no additional folders
+        # Single versioned profile: no extra notice needed
         (
             [("v1-1", True)],
             "v1-1\\Mod",
             [],
         ),
-        # Legacy FreeCAD 1.0 only: no additional folders
+        # Legacy FreeCAD 1.0 only: no extra notice needed
         (
             [("Mod", True)],
             "Mod",
             [],
         ),
-        # Non-version folders and files are excluded from additional targets
+        # Non-version folders and files are excluded
         (
             [("v1-1", True), ("v2-0-backup", True), ("v9-9", False), ("v1-0", True)],
             "v1-1\\Mod",
@@ -562,10 +525,10 @@ def test_uninstall_path_never_calls_setuponly_externals():
         ),
     ],
 )
-def test_collect_additional_freecad_mod_dirs_contract(
-    tmp_path, entries, expected_primary, expected_additional
+def test_collect_other_freecad_mod_dirs_contract(
+    tmp_path, entries, expected_primary, expected_other
 ):
-    """Verify multi-profile target collection mirrored from CollectAdditionalFreeCadModDirs."""
+    """Verify multi-profile discovery mirrored from CollectOtherFreeCadModDirs."""
     freecad_root = tmp_path / "FreeCAD"
     freecad_root.mkdir()
     for name, is_dir in entries:
@@ -595,11 +558,11 @@ def test_collect_additional_freecad_mod_dirs_contract(
     else:
         primary = "v1-1\\Mod"
 
-    additional = [rel for _, rel in versioned if rel.lower() != primary.lower()]
+    other = [rel for _, rel in versioned if rel.lower() != primary.lower()]
     if (freecad_root / "Mod").is_dir() and primary.lower() != "mod":
-        additional.append("Mod")
-    additional.sort(key=str.lower)
+        other.append("Mod")
+    other.sort(key=str.lower)
 
     assert primary == expected_primary
-    assert additional == expected_additional
+    assert other == expected_other
 

@@ -256,6 +256,77 @@ begin
     Result := FallbackMod;
 end;
 
+function CollectOtherFreeCadModDirs(const ChosenModDir: string): TArrayOfString;
+var
+  FreeCadRoot, LegacyMod, CandidateMod, NormalizedChosen, Tmp: string;
+  FindRec: TFindRec;
+  Major, Minor, Count, I, J: Integer;
+begin
+  SetArrayLength(Result, 0);
+  Count := 0;
+  FreeCadRoot := ExpandConstant('{userappdata}\FreeCAD');
+  LegacyMod := FreeCadRoot + '\Mod';
+  NormalizedChosen := RemoveBackslashUnlessRoot(ChosenModDir);
+
+  if FindFirst(FreeCadRoot + '\v*-*', FindRec) then
+  begin
+    try
+      repeat
+        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+           TryParseFreeCadVersionDir(FindRec.Name, Major, Minor) then
+        begin
+          CandidateMod := FreeCadRoot + '\' + FindRec.Name + '\Mod';
+          if CompareText(RemoveBackslashUnlessRoot(CandidateMod), NormalizedChosen) <> 0 then
+          begin
+            SetArrayLength(Result, Count + 1);
+            Result[Count] := CandidateMod;
+            Count := Count + 1;
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+
+  if DirExists(LegacyMod) and
+     (CompareText(RemoveBackslashUnlessRoot(LegacyMod), NormalizedChosen) <> 0) then
+  begin
+    SetArrayLength(Result, Count + 1);
+    Result[Count] := LegacyMod;
+    Count := Count + 1;
+  end;
+
+  for I := 0 to Count - 2 do
+  begin
+    for J := I + 1 to Count - 1 do
+    begin
+      if CompareText(Result[I], Result[J]) > 0 then
+      begin
+        Tmp := Result[I];
+        Result[I] := Result[J];
+        Result[J] := Tmp;
+      end;
+    end;
+  end;
+end;
+
+function FormatOtherFreeCadProfilesNote(const OtherMods: TArrayOfString;
+  const Indent, NewLine: string): string;
+var
+  I: Integer;
+begin
+  Result := '';
+  if GetArrayLength(OtherMods) = 0 then
+    Exit;
+
+  Result := 'Other FreeCAD Mod folder(s) detected (not modified):';
+  for I := 0 to GetArrayLength(OtherMods) - 1 do
+    Result := Result + NewLine + Indent + OtherMods[I];
+  Result := Result + NewLine +
+    'If you run one of those FreeCAD versions instead, extract the release ZIP into its Mod folder.';
+end;
+
 function EnsureRealDirectory(const Path: string): Boolean;
 begin
   Result := True;
@@ -345,14 +416,49 @@ begin
     WizardForm.DirEdit.Text := ResolvedInstallDir;
 end;
 
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  ChosenModDir, ChosenAppDir, OtherNote: string;
+  OtherMods: TArrayOfString;
+begin
+  Result := '';
+  if MemoUserInfoInfo <> '' then
+    Result := Result + MemoUserInfoInfo + NewLine + NewLine;
+
+  ChosenModDir := DetectFreeCadModDir();
+  ChosenAppDir := WizardDirValue;
+  if ChosenAppDir = '' then
+    ChosenAppDir := ChosenModDir + '\PDFVectorImporter';
+
+  Result := Result + 'FreeCAD install folder:' + NewLine + Space + ChosenAppDir;
+
+  OtherMods := CollectOtherFreeCadModDirs(ChosenModDir);
+  OtherNote := FormatOtherFreeCadProfilesNote(OtherMods, Space, NewLine);
+  if OtherNote <> '' then
+    Result := Result + NewLine + NewLine + OtherNote;
+
+  if MemoTasksInfo <> '' then
+    Result := Result + NewLine + NewLine + MemoTasksInfo;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ChosenModDir, OtherNote, CompletionText: string;
+  OtherMods: TArrayOfString;
 begin
   if (CurStep = ssPostInstall) and (not WizardSilent) then
   begin
-    MsgBox(
+    ChosenModDir := DetectFreeCadModDir();
+    OtherMods := CollectOtherFreeCadModDirs(ChosenModDir);
+    OtherNote := FormatOtherFreeCadProfilesNote(OtherMods, '  ', #13#10);
+
+    CompletionText :=
       'PDF Vector Importer was installed to:' + #13#10 + ExpandConstant('{app}') + #13#10#13#10 +
-      'Restart FreeCAD. This installer includes offline PyMuPDF plus exact CPython 3.10 and 3.11 fontTools runtimes under src\lib.',
-      mbInformation, MB_OK
-    );
+      'Restart FreeCAD. This installer includes offline PyMuPDF plus exact CPython 3.10 and 3.11 fontTools runtimes under src\lib.';
+    if OtherNote <> '' then
+      CompletionText := CompletionText + #13#10#13#10 + OtherNote;
+
+    MsgBox(CompletionText, mbInformation, MB_OK);
   end;
 end;

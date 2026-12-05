@@ -7726,11 +7726,11 @@ def _verified_text3d_linear_glyph(source_shape, baseline, up):
 
 
 def _text3d_translated_glyph_copy(linear_shape, origin):
-    """Independent copy of a proven glyph solid, moved to the character origin.
+    """A proven glyph solid placed at the character origin, geometry shared.
 
-    The translation is baked into the copied geometry (no OCC location), so
-    each character gets exactly the poles a single full-matrix
-    transformGeometry produces.
+    The source geometry is immutable. Give each occurrence its own placement
+    while sharing the verified glyph topology. The host's world-space geometry
+    accessors include that location during clipping and native save/reopen.
     """
     matrix = FreeCAD.Matrix()
     matrix.A11, matrix.A21 = 1.0, 0.0
@@ -7738,7 +7738,7 @@ def _text3d_translated_glyph_copy(linear_shape, origin):
     matrix.A14, matrix.A24, matrix.A34 = origin
     transformed = getattr(linear_shape, "transformed", None)
     if callable(transformed):
-        return transformed(matrix, True)
+        return transformed(matrix, False)
     placed = linear_shape.copy()
     placed.transformShape(matrix, True)
     return placed
@@ -7753,8 +7753,8 @@ def _build_positioned_text3d_compound_shape(
     Each character's matrix is split into its linear part (font scale,
     rotation, shear) and its origin. The glyph solid under a given linear
     part is built and proven once per import (memo key: character, font,
-    size, depth, linear terms); every character then gets an independent
-    copy moved to its own origin, checked by its bounding-box shift.
+    size, depth, linear terms); every character then gets its own placement
+    of that shared solid at its own origin, checked by its bounding-box shift.
     """
     characters = source_character_layout["characters"]
     if "".join(row["text"] for row in characters) != source_text:
@@ -11967,6 +11967,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
     except (RuntimeError, ValueError, TypeError) as exc:
         _warn(f"Page {page_num}: embedded image inventory failed: {exc}")
         return 0
+    masked_xrefs = {r["xref"] for r in infos if r.get("has-mask") and r.get("xref")}
     instances = []
     for info in infos:
         bbox = info.get("bbox")
@@ -12288,6 +12289,12 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                     ip, "p%d:img%d" % (int(page_num), idx), "raster")
                 img_group.addObject(ip)
                 placed += 1
+                if xref in masked_xrefs:
+                    # Its display-only overlay is decided once the page's
+                    # native paint exists. Queueing it never fails this plane.
+                    pending = getattr(opts, "_pending_masked_images", None)
+                    if isinstance(pending, list):
+                        pending.append((ip.Name, xref, tuple(rect), dpi))
             except (RuntimeError, OSError, ValueError, TypeError,
                     AttributeError) as exc:
                 _warn(
@@ -12991,6 +12998,45 @@ def _page_visual_inventory(page, import_mode: str):
     return drawings, image_count
 
 
+def _add_masked_image_displays(page, opts, fc_doc, *, page_num, parent, objects,
+                               mapper, source_sha) -> int:
+    """Show queued masked images above earlier opaque paint (display only).
+
+    Each masked image keeps its native image plane. One display that cannot
+    be proved or written is recorded in picture_items_degraded and skipped;
+    it never costs the page. A failure that leaves part of a display behind
+    is an uncertain rollback, so it still stops the page.
+    """
+    try:
+        from .PDFMaskedImageDisplay import add_display
+    except ImportError:
+        from PDFMaskedImageDisplay import add_display
+    added = 0
+    for candidate in list(getattr(opts, "_pending_masked_images", None) or []):
+        names_before = {obj.Name for obj in fc_doc.Objects}
+        try:
+            entry = add_display(page, fitz, candidate, doc=fc_doc, parent=parent,
+                                objects=objects, mapper=mapper,
+                                asset_dir=_raster_asset_dir(), save_pixmap=_save_pixmap_atomic,
+                                source_sha256=source_sha)
+        except Exception as exc:
+            leftover = sorted(obj.Name for obj in fc_doc.Objects if obj.Name not in names_before)
+            if leftover:
+                raise RuntimeError("masked image display left partial objects: "
+                                   + ", ".join(leftover)) from exc
+            # MuPDF's own errors (FzErrorBase) are not RuntimeError subclasses.
+            _record_degraded_picture_item(opts, dict(
+                page_number=int(page_num), kind="masked_image_display",
+                source_xref=candidate[1], delivered="skipped", reason=str(exc),
+                canonical_object=candidate[0]))
+            continue
+        if entry:
+            opts._final_source_paint_displays = list(
+                getattr(opts, "_final_source_paint_displays", None) or []) + [entry]
+            added += 1
+    return added
+
+
 def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
     """Inner implementation — pdf_doc is guaranteed to be closed by caller."""
     if pdf_doc.is_encrypted:
@@ -13400,6 +13446,8 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             _warn(f"Hatch detection failed: {e}")
 
     obj_count = 0
+    # Masked images placed on this page; their display overlays come last.
+    opts._pending_masked_images = []
 
     source_sha = str(getattr(opts, "_pdf_sha256", "") or _pdf_file_sha256(pdf_path))
     rect_order_plans = []
@@ -14664,6 +14712,12 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                "reason": "source qualification or exact pixel budget unavailable; editable source geometry retained"}]
              if unsupported else [])
         opts._report_extra = report_extra
+
+    if not placed_full_page_raster_background and getattr(opts, "_pending_masked_images", None):
+        obj_count += _add_masked_image_displays(
+            page, opts, fc_doc, page_num=page_num, parent=top_group or fc_doc,
+            objects=[obj for obj in fc_doc.Objects if obj.Name not in page_existing_object_names],
+            mapper=lambda point: _to_fc(point, page_h, opts, scale), source_sha=source_sha)
 
     if not placed_full_page_raster_background:
         try:

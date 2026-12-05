@@ -89,8 +89,12 @@ def stroke_spec(row):
                 source_draw_order=row["seqno"])
 
 
-def plan_opaque_images(page, fitz, source_sha256):
-    """Prove source occurrences and the complete later overlapping paint set."""
+def plan_opaque_images(page, fitz, source_sha256, declined=None):
+    """Prove source occurrences and the complete later overlapping paint set.
+
+    ``declined`` (optional list) receives the reason when the page's source
+    SVG cannot be read; the result is then empty, as for any unproved page.
+    """
     if re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
         raise ValueError("Invalid original PDF image-order identity")
     if int(page.rotation) or tuple(page.rect)[:2] != (0., 0.):
@@ -105,7 +109,7 @@ def plan_opaque_images(page, fitz, source_sha256):
     log = [(kind, _box(bounds)) for kind, bounds in page.get_bboxlog()]
     image_orders = [(i, box) for i, (kind, box) in enumerate(log) if kind == "fill-image"]
     svg = page.get_svg_image(text_as_path=False)
-    svg_images = _svg_images(svg, fitz)
+    svg_images = _svg_images(svg, fitz, declined)
     if len(inventory) != len(image_orders) or len(svg_images) != len(inventory):
         return []
     raw = {r["seqno"]: r for r in page.get_drawings()}
@@ -301,9 +305,27 @@ def _clip_quad(node, inherited):
     return tuple(_point(matrix, p) for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
 
 
-def _svg_images(svg, fitz):
+def _source_svg_root(svg, declined=None):
+    """The renderer's page SVG as XML, or None when it is not well-formed.
+
+    PyMuPDF copies source text into this SVG as character references, and a
+    control character such as U+0014 becomes one that XML 1.0 forbids. That
+    page then has no proof here; its paint and text are delivered as without
+    one. The reason is appended to ``declined`` so the import report can say so.
+    """
+    try:
+        return ET.fromstring(svg)
+    except ET.ParseError as exc:
+        if declined is not None:
+            declined.append(dict(reason="source_svg_not_well_formed_xml", detail=str(exc)))
+        return None
+
+
+def _svg_images(svg, fitz, declined=None):
     """Painted, opaque image occurrences with proven full-quad clipping."""
-    root = ET.fromstring(svg)
+    root = _source_svg_root(svg, declined)
+    if root is None:
+        return []
     if not _neutral(root, {"version", "width", "height", "viewBox", "opacity"}):
         return []
     ids = {}

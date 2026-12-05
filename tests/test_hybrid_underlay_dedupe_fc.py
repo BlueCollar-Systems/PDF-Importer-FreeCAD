@@ -33,7 +33,6 @@ import json
 import hashlib
 import math
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -49,24 +48,11 @@ SPAN_AWAY_TEXT = "DEDUPEALPHA"
 SPAN_OVER_TEXT = "OVER"
 DENSE_IMAGE_COUNT = 65
 
-_FREECADCMD_CANDIDATES = (
-    os.environ.get("BCS_FREECADCMD", ""),
-    r"C:\Program Files\FreeCAD 1.1\bin\FreeCADCmd.exe",
-    r"C:\Program Files\FreeCAD 1.0\bin\FreeCADCmd.exe",
-)
-
 _EMBED_FONT_CANDIDATES = (
     r"C:\Windows\Fonts\arial.ttf",
     r"C:\Windows\Fonts\verdana.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 )
-
-
-def _find_freecadcmd() -> str:
-    for candidate in _FREECADCMD_CANDIDATES:
-        if candidate and Path(candidate).is_file():
-            return candidate
-    return shutil.which("FreeCADCmd") or ""
 
 
 def _probe_env(tmp_path, user_home, **paths):
@@ -415,15 +401,12 @@ DENSE_PROBE_SOURCE = PROBE_SOURCE.replace(
 
 
 def test_hybrid_delivers_per_image_planes_without_full_page_underlay(
-    tmp_path, freecad_user_home
+    tmp_path, freecadcmd, freecad_user_home
 ):
     try:
         import fitz  # noqa: F401
     except ImportError:
         pytest.skip("PyMuPDF (fitz) unavailable in the dev environment")
-    freecadcmd = _find_freecadcmd()
-    if not freecadcmd:
-        pytest.skip("FreeCADCmd.exe not found — hybrid delivery not exercised")
     font_file = _find_embed_font()
     if not font_file:
         pytest.skip("no embeddable TTF found for the fixture text spans")
@@ -610,15 +593,12 @@ def test_hybrid_delivers_per_image_planes_without_full_page_underlay(
 
 
 def test_dense_embedded_images_use_one_exact_persistent_transparent_composite(
-    tmp_path, freecad_user_home,
+    tmp_path, freecadcmd, freecad_user_home,
 ):
     try:
         import fitz
     except ImportError:
         pytest.skip("PyMuPDF (fitz) unavailable in the dev environment")
-    freecadcmd = _find_freecadcmd()
-    if not freecadcmd:
-        pytest.skip("FreeCADCmd.exe not found — dense image delivery not exercised")
 
     fixture = tmp_path / "dense_images_fixture.pdf"
     _build_dense_image_fixture(fixture)

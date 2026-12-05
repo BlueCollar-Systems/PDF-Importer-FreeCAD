@@ -1,12 +1,9 @@
 # Installing PDF Vector Importer (FreeCAD)
 
 **Version:** see `PDFVectorImporter/package.xml`  
-**Tested:** by hand on FreeCAD **1.1.4** on Windows (no automated FreeCAD test yet). Needs a FreeCAD with Python 3.10 or newer (FreeCAD 1.0+).  
+**Tested:** on FreeCAD **1.1.4** on Windows, including desktop and headless checks. Needs a FreeCAD with Python 3.10 or newer (FreeCAD 1.0+).
+
 **Not listed in FreeCAD's Addon Manager yet:** install with Setup.exe (Windows) or copy the folder by hand, as below.
-
-## Why the workbench can disappear
-
-FreeCAD **1.1** stores user data under a **versioned profile**, not the legacy `FreeCAD\Mod\` folder:
 
 ## Before you import (text modes & scale)
 
@@ -22,7 +19,9 @@ Professional import — maximum fidelity; Auto picks vector, raster, or hybrid p
 
 ## Upgrading / skipping versions
 
-Run the latest `FreeCAD-PDF-Importer-Setup.exe` from Releases — it replaces the workbench under your FreeCAD user Mod folder. Skipping versions is fine; restart FreeCAD and run `preflight_check.py` once after a major jump.
+Close FreeCAD and run the versioned `FreeCAD-PDF-Importer-Setup_vX.Y.Z.exe` from Releases. You can skip versions. Restart FreeCAD, choose **PDF Vector Importer** and check that the **PDF Import** toolbar appears.
+
+FreeCAD 1.1 uses a versioned user profile. Use the Mod folder for your FreeCAD version.
 
 | FreeCAD | Mod folder (Windows) |
 |---------|----------------------|
@@ -127,9 +126,9 @@ Manual fallback install:
 
 (Adjust `python.exe` for your FreeCAD version.)
 
-## Preflight (before first import)
+## Optional preflight for source checkouts
 
-From the repo root (or after copying `preflight_check.py` beside your install):
+Run these commands from the repository root. The diagnostics check uses the checkout’s bundled runtime for the Python interpreter running the script.
 
 ```powershell
 python preflight_check.py

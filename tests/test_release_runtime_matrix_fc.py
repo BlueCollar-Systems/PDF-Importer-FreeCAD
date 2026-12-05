@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
 import subprocess
 
@@ -178,3 +179,16 @@ def test_release_build_inputs_retire_the_obsolete_single_abi_lock() -> None:
 
     assert set(build_release.RELEASE_BUILD_INPUTS) == expected
     assert not (build_release.REPO_ROOT / "requirements-release.lock").exists()
+
+
+def test_packaged_pymupdf_notice_has_the_full_license_and_matching_sources():
+    files = dict(build_release._capture_first_party_files()[0])
+    license_path = Path("licenses/AGPL-3.0.txt")
+    assert hashlib.sha256(files[license_path]).hexdigest() == (
+        "57c8ff33c9c0cfc3ef00e650a1cc910d7ee479a8bc509f6c9209a7c2a11399d6"
+    )
+    notice = files[Path("THIRD_PARTY_NOTICES.md")].decode("utf-8")
+    pymupdf_version = build_release.PYMUPDF_SPEC.split("==")[1]
+    assert license_path.as_posix() in notice
+    assert f"https://pypi.org/project/PyMuPDF/{pymupdf_version}/#files" in notice
+    assert build_release.EXPECTED_RUNTIME_WHEELS["common"] in notice

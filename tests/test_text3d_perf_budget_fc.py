@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -33,19 +32,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_BUDGET_S = 240.0
 DEFAULT_MIN_SPANS = 300
-
-_FREECADCMD_CANDIDATES = (
-    os.environ.get("BCS_FREECADCMD", ""),
-    r"C:\Program Files\FreeCAD 1.1\bin\FreeCADCmd.exe",
-    r"C:\Program Files\FreeCAD 1.0\bin\FreeCADCmd.exe",
-)
-
-
-def _find_freecadcmd() -> str:
-    for candidate in _FREECADCMD_CANDIDATES:
-        if candidate and Path(candidate).is_file():
-            return candidate
-    return shutil.which("FreeCADCmd") or ""
 
 
 def _probe_env(tmp_path, user_home, **paths):
@@ -97,7 +83,7 @@ with open(out_path, "w") as handle:
 """
 
 
-def test_dense_page_3d_text_stays_inside_budget(tmp_path, freecad_user_home):
+def test_dense_page_3d_text_stays_inside_budget(tmp_path, freecadcmd, freecad_user_home):
     if os.environ.get("BCS_SKIP_FC_PERF_BUDGET") == "1":
         pytest.skip("BCS_SKIP_FC_PERF_BUDGET=1 — perf budget not measured on this runner")
     pdf_path = os.environ.get("BCS_FC_PERF_BUDGET_PDF", "")
@@ -108,9 +94,6 @@ def test_dense_page_3d_text_stays_inside_budget(tmp_path, freecad_user_home):
         )
     if not Path(pdf_path).is_file():
         pytest.skip("BCS_FC_PERF_BUDGET_PDF does not exist — perf budget not measured")
-    freecadcmd = _find_freecadcmd()
-    if not freecadcmd:
-        pytest.skip("FreeCADCmd.exe not found — dense-page perf budget not measured")
 
     probe_path = tmp_path / "perf_budget_probe.py"
     probe_path.write_text(PROBE_SOURCE % {"repo": str(REPO_ROOT)}, encoding="utf-8")

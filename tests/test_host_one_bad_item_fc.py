@@ -25,15 +25,8 @@ import os
 import subprocess
 from pathlib import Path
 
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FREECADCMD = os.environ.get("BCS_FREECADCMD", "")
-
-pytestmark = pytest.mark.skipif(
-    not FREECADCMD or not Path(FREECADCMD).is_file(),
-    reason="set BCS_FREECADCMD to FreeCADCmd.exe to run the real-host step-down check",
-)
 
 GAP_STROKE = b"q 0 0 0 RG 1 w 60 200 m 300 200 l 60 190 m 300 190 l S Q"
 # PDF numbers are single precision: at x = 6 the next value up is 6.0000019,
@@ -105,7 +98,7 @@ def _make_pdf(path: Path, total: int, bad_page: int, raw: bytes) -> None:
     doc.close()
 
 
-def _run_probe(tmp_path: Path, pdf: Path, user_home: Path):
+def _run_probe(freecadcmd, tmp_path: Path, pdf: Path, user_home: Path):
     probe = tmp_path / "one_bad_item_probe.py"
     probe.write_text(PROBE, encoding="utf-8")
     out = tmp_path / "probe_result.json"
@@ -118,7 +111,7 @@ def _run_probe(tmp_path: Path, pdf: Path, user_home: Path):
                # private and short (tests/conftest.py): no report copy lands in
                # your profile, and a long --basetemp cannot break FreeCAD's paths
                FREECAD_USER_HOME=str(user_home))
-    completed = subprocess.run([FREECADCMD, str(probe)], env=env, stdin=subprocess.DEVNULL,
+    completed = subprocess.run([freecadcmd, str(probe)], env=env, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=600)
     assert out.is_file(), "probe wrote nothing (rc=%s)\n%s\n%s" % (
         completed.returncode, completed.stdout[-2000:], completed.stderr[-2000:])
@@ -130,10 +123,10 @@ def _run_probe(tmp_path: Path, pdf: Path, user_home: Path):
 
 
 def test_disconnected_stroke_subpaths_are_native_wires_without_step_down(
-        tmp_path, freecad_user_home):
+        tmp_path, freecadcmd, freecad_user_home):
     pdf = tmp_path / "D042_gap_3_sheets.pdf"
     _make_pdf(pdf, 3, 2, GAP_STROKE)
-    result, report, log = _run_probe(tmp_path, pdf, freecad_user_home)
+    result, report, log = _run_probe(freecadcmd, tmp_path, pdf, freecad_user_home)
     assert result["raised"] is None, log[-3000:]
     assert result["import_status"] == "success"
     assert result["page_groups"] == ["PDF_Page_1", "PDF_Page_2", "PDF_Page_3"]
@@ -148,10 +141,10 @@ def test_disconnected_stroke_subpaths_are_native_wires_without_step_down(
 
 
 def test_a_stroke_occ_cannot_join_costs_that_stroke_not_the_three_sheets(
-        tmp_path, freecad_user_home):
+        tmp_path, freecadcmd, freecad_user_home):
     pdf = tmp_path / "D042_near_gap_3_sheets.pdf"
     _make_pdf(pdf, 3, 2, NEAR_GAP_STROKE)
-    result, report, log = _run_probe(tmp_path, pdf, freecad_user_home)
+    result, report, log = _run_probe(freecadcmd, tmp_path, pdf, freecad_user_home)
     assert result["raised"] is None, log[-3000:]
     assert result["import_status"] == "success"
     assert result["page_groups"] == ["PDF_Page_1", "PDF_Page_2", "PDF_Page_3"]
@@ -166,10 +159,10 @@ def test_a_stroke_occ_cannot_join_costs_that_stroke_not_the_three_sheets(
 
 
 def test_a_fill_occ_cannot_face_is_drawn_as_its_outline_and_both_sheets_arrive(
-        tmp_path, freecad_user_home):
+        tmp_path, freecadcmd, freecad_user_home):
     pdf = tmp_path / "D042_bow_tie_2_sheets.pdf"
     _make_pdf(pdf, 2, 2, BOW_TIE_FILL)
-    result, report, log = _run_probe(tmp_path, pdf, freecad_user_home)
+    result, report, log = _run_probe(freecadcmd, tmp_path, pdf, freecad_user_home)
     assert result["raised"] is None, log[-3000:]
     assert result["page_groups"] == ["PDF_Page_1", "PDF_Page_2"]
     block = report["extra"]["geometry_items_degraded"]

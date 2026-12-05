@@ -15,26 +15,12 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-_FREECADCMD_CANDIDATES = (
-    os.environ.get("BCS_FREECADCMD", ""),
-    r"C:\Program Files\FreeCAD 1.1\bin\FreeCADCmd.exe",
-    r"C:\Program Files\FreeCAD 1.0\bin\FreeCADCmd.exe",
-)
-
-
-def _find_freecadcmd() -> str:
-    for candidate in _FREECADCMD_CANDIDATES:
-        if candidate and Path(candidate).is_file():
-            return candidate
-    return shutil.which("FreeCADCmd") or ""
 
 
 def _probe_env(tmp_path, user_home, **paths):
@@ -98,7 +84,7 @@ with open(out_path, "w") as handle:
 
 
 def test_raster_only_fixture_delivers_image_plane_with_honest_report(
-    tmp_path, freecad_user_home
+    tmp_path, freecadcmd, freecad_user_home
 ):
     corpus_root = os.environ.get("BCS_CORPUS_ROOT", "")
     if not corpus_root:
@@ -106,9 +92,6 @@ def test_raster_only_fixture_delivers_image_plane_with_honest_report(
     fixture = Path(corpus_root) / "tier2" / "pdf-type-matrix" / "raster_only.pdf"
     if not fixture.is_file():
         pytest.skip(f"raster-only fixture missing: {fixture}")
-    freecadcmd = _find_freecadcmd()
-    if not freecadcmd:
-        pytest.skip("FreeCADCmd.exe not found — raster delivery not exercised")
 
     probe_path = tmp_path / "raster_fixture_probe.py"
     probe_path.write_text(PROBE_SOURCE % {"repo": str(REPO_ROOT)}, encoding="utf-8")

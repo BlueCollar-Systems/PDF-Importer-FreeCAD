@@ -25,19 +25,10 @@ Not listed in FreeCAD's Addon Manager yet. Other ways to install (ZIP, manual co
 
 Change notes for each version are in [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
-The v4.0.119 test candidate attaches the Windows image rendering guard before
-FreeCAD restores native image visibility or display mode. The v4.0.118 desktop
-test displayed and saved the drawing, but its fresh reopen still reported the
-graphics error before the deferred image attachment. The earlier attachment
-targets that timing gap while preserving source pixels, native geometry,
-visibility and user styles. Paper attachment and earlier restoration fixes
-are retained. Exact v4.0.119 desktop save and fresh reopen checks remain
-pending before release.
+Release v4.0.119 was published on October 23, 2026. It attaches the Windows image rendering guard before FreeCAD restores native image visibility or display mode. The release ZIP passed headless import, save and fresh-process reopen checks in FreeCAD 1.1.4. [Release notes and validation](docs/release-notes/v4.0.119.md)
 
+## Desktop validation recorded October 18, 2026
 
-## Dated validation update — October 18, 2026
-
-The pending sentence above records the v4.0.119 candidate's pre-test state.
 The later local r14 operator guide records October 15 checks in FreeCAD 1.1.4
 on Windows: retained foundation-document Open, normal Save As, fresh process
 reopen, animated Fit All, public-API image refresh and normal close. It records
@@ -59,7 +50,7 @@ native acceptance. The retained October 12 scale-tool receipt concerns older
 source and synthetic App/Part controls, not the 4.0.119 restoration session.
 
 New PDF imports, additional text modes, full visual comparison and other hosts
-remain separate checks. Local r14 is 4.0.119; GitHub Latest remains 4.0.115.
+were outside the recorded desktop session.
 Old candidates, build-time pending records and original failures remain.
 
 ## Structural Steel Shape Assets
@@ -163,27 +154,25 @@ The secret decodes to this schema; use only synthetic values in documentation:
    - `FreeCAD-PDF-Importer_vX.Y.Z.zip`
    - `FreeCAD-PDF-Importer-Setup_vX.Y.Z.exe`
 
-### Auto-Release Mint on `main` Pushes
-The `auto-release` workflow mints a `vX.Y.Z` release automatically when a
-push to `main` carries a version bump. The `auto-release` workflow builds and publishes both artifacts
-atomically before the release becomes immutable. Two deliberate guards apply:
+### Release workflow
 
-- Docs-only pushes never mint: the workflow ignores `**/*.md`, `docs/**`,
-  and archive paths (board Q-08-a / ANS-09-1).
-- Commits marked `[skip release]` (docs/test/CI-only by convention) skip
-  the release job entirely.
-
-**Escape hatch (canonical):** if a release commit's only diff is markdown —
-for example a README badge correction that must still ship as a release —
-the push cannot trigger `auto-release`. Mint it manually instead:
+The release job runs when a maintainer manually dispatches `auto-release.yml`.
+It reads the version from `PDFVectorImporter/package.xml`. The default dispatch
+builds and validates the release assets for that version.
 
 ```bash
-gh workflow run auto-release.yml
+gh workflow run auto-release.yml --ref main
 ```
 
-The dispatched run re-reads the committed version, runs the full release
-gates, and mints the tag exactly as a push-triggered run would (this is how
-v4.0.67's badge correction shipped).
+For an approved new version, dispatch the workflow on the release commit's
+branch with the `publish_release` input set to `true`. The `auto-release` workflow builds and publishes both artifacts (the installer and add-on ZIP) with the installer attestation after validation.
+An existing version tag is preserved. [Release workflow](.github/workflows/auto-release.yml)
+
+### Running the importer tests
+
+Run `python -m pytest tests/` for the regular suite. To include the headless
+FreeCAD probes, set `BCS_FREECADCMD` to the full path of the FreeCADCmd
+executable before running pytest. Some probes also require a drawing fixture.
 
 ## Free Structural Steel Shapes (CC0)
 
@@ -318,7 +307,7 @@ See **[COMPATIBILITY.md](COMPATIBILITY.md)** for the full matrix. Summary:
 
 | FreeCAD Version | Python | PyMuPDF | Status |
 |----------------|--------|---------|--------|
-| 1.1.x | 3.11 | 1.28.2 bundled offline | ✅ tested by hand on 1.1.4 (no automated FreeCAD test yet) |
+| 1.1.x | 3.11 | 1.28.2 bundled offline | ✅ tested by hand on 1.1.4, with headless import and reopen checks |
 | 1.0.x | 3.11 | 1.28.2 bundled offline | ⚠️ Expected (not tested) |
 | 0.21.x | 3.10+ builds only | 1.28.2 bundled offline on 3.10 | ⚠️ Only builds that bundle Python 3.10+; the official 0.21 Windows installer (Python 3.8) is not supported yet |
 | 26.x (new calendar version numbers) | not checked | | ⚠️ not yet tested |
@@ -326,7 +315,7 @@ See **[COMPATIBILITY.md](COMPATIBILITY.md)** for the full matrix. Summary:
 | 0.20 and earlier | 3.8–3.9 | | ❌ Not supported (needs Python 3.10+) |
 
 Evidence levels:
-- `✅ tested by hand`: a person imported real drawings on that version; no automated FreeCAD test runs yet.
+- `✅ tested by hand`: a person imported real drawings on that version.
 - `⚠️ Expected`: same Python and runtime as a tested version, but never run on it.
 - `❌ Not supported`: known not to work.
 

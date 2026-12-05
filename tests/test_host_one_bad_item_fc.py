@@ -11,11 +11,13 @@ Fixtures are fictional (job D042, mark EX101), built from raw content streams:
     1.9e-6 pt (6.7e-7 mm in the model): inside the importer's endpoint
     tolerance, so it stays one subpath, but above OCC's own 1e-7, so OCC
     refuses it as one wire and it steps down;
-  * two sheets, sheet 2 holds a self-crossing filled outline (bow tie). Its
-    fill cannot be a face (PyMuPDF gives it as an open path, and OCC refuses
-    the self-crossing face anyway): its outline arrives in the fill colour and
-    the unpainted fill is listed.
-Before the step-down the last two imports ended with an empty document.
+  * two sheets, sheet 2 holds a self-crossing filled outline (bow tie).
+    PyMuPDF gives it as a path that ends at its start without a close flag;
+    PDF fills it as closed. OCC refuses the self-crossing face, so it is
+    painted by its fill rule instead: both triangles, nothing stepped down.
+Before the step-down the last two imports ended with an empty document; after
+it, until fills were painted by their fill rule, the bow tie arrived as an
+outline with its fill listed as not painted.
 """
 from __future__ import annotations
 
@@ -158,23 +160,19 @@ def test_a_stroke_occ_cannot_join_costs_that_stroke_not_the_three_sheets(
     assert "1 drawing item on page 2 could not be built as requested" in report["extra"]["human_summary"]
 
 
-def test_a_fill_occ_cannot_face_is_drawn_as_its_outline_and_both_sheets_arrive(
+def test_a_fill_occ_cannot_face_is_painted_by_its_fill_rule_and_both_sheets_arrive(
         tmp_path, freecadcmd, freecad_user_home):
     pdf = tmp_path / "D042_bow_tie_2_sheets.pdf"
     _make_pdf(pdf, 2, 2, BOW_TIE_FILL)
     result, report, log = _run_probe(freecadcmd, tmp_path, pdf, freecad_user_home)
     assert result["raised"] is None, log[-3000:]
     assert result["page_groups"] == ["PDF_Page_1", "PDF_Page_2"]
-    block = report["extra"]["geometry_items_degraded"]
-    assert (block["total"], block["pages"]) == (1, [2])
-    (entry,) = block["items"]
-    assert entry["kind"] == "fill"
-    assert entry["delivered"] == "outline" and "face" in entry["reason"].lower()
-    # The outline that stands in for the fill: its own line since PR #97, a
-    # StepDownOutline before; either way it is named in the report and valid.
-    created = entry["created_entity_ids"]
-    assert created and all(result["shapes"][name]["valid"] for name in created)
-    assert sum(result["shapes"][name]["edges"] for name in created) == 4
-    assert "1 drawing item on page 2 could not be built as requested" in report["extra"]["human_summary"]
-    assert report["fallback"]["used"] is True
-    assert report["extra"]["import_contract_ready"]["ready"] is False
+    assert "geometry_items_degraded" not in report["extra"]
+    (record,) = report["extra"]["winding_rule_fills"]
+    assert (record["page"], record["fill_rule"], record["painted_cell_count"]) == (2, "nonzero", 2)
+    # Two 80 x 50 pt triangles meeting at the crossing: 4000 square points.
+    expected = 4000.0 * (25.4 / 72.0) ** 2
+    assert abs(record["native_area"] - expected) <= 1e-6 * expected
+    shape = result["shapes"][record["created_entity_id"]]
+    assert shape["valid"] is True
+    assert report["fallback"]["used"] is False

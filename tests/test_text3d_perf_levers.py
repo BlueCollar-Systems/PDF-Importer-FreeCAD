@@ -471,14 +471,15 @@ def test_wirestring_memo_scope_without_part_is_inert(monkeypatch):
 # The positioned 3D Text builder splits each character's PDF matrix into its
 # linear part (font scale, rotation, shear) and its origin. The glyph solid
 # under one linear part is transformed and proven once per import; every
-# character then gets an independent translated copy. These fakes count the
-# expensive OCC calls.
+# character then gets its own placement of that shared solid (an OCC location,
+# not a geometry copy). These fakes count the expensive OCC calls.
 
 
 class _GlyphLog:
     def __init__(self):
         self.transform_geometry = []
         self.translations = []
+        self.translated_sources = []
         self.bakes = []
 
 
@@ -534,9 +535,10 @@ class CountingGlyph:
         return self._apply(m)
 
     def transformed(self, m, copy=False):
-        assert copy is True, "each character must get an independent copy"
+        assert copy is False, "placed glyphs share the verified source topology"
         assert (m.A11, m.A21, m.A12, m.A22) == (1.0, 0.0, 0.0, 1.0)
         self.log.translations.append((m.A14, m.A24, m.A34))
+        self.log.translated_sources.append(self)
         return self._apply(m)
 
 
@@ -613,6 +615,23 @@ def test_each_character_translation_equals_its_local_origin(glyph_host):
     assert compound.points[0] == (5.0, -2.0, 0.0)
     assert compound.points[3] == pytest.approx((7.25 + 2.0 * 3.5 * 0.6, 1.5 + 3.5, 0.42))
     assert compound.points[5] == pytest.approx((-3.0 - 0.8 * 3.5, 4.0 + 2.1 + 0.6 * 3.5, 0.42))
+
+
+def test_repeated_glyphs_are_placements_of_one_shared_verified_solid(glyph_host):
+    # Memory lever: a repeated character is one proven solid placed many
+    # times, never a geometry copy per character. Each placement still lands
+    # exactly on its own source origin, so nothing moves on the drawing.
+    origins = [(0.0, 0.0), (2.5, 0.0), (5.0, -1.0), (7.5, 3.25)]
+    compound = _build_span([_char("G", x, y) for x, y in origins])[0]
+    sources = glyph_host.translated_sources
+    assert len(sources) == len(origins)
+    assert all(source is sources[0] for source in sources)
+    assert len(glyph_host.transform_geometry) == 1
+    assert glyph_host.translations == [(x, y, 0.0) for x, y in origins]
+    linear = sources[0].points
+    for index, (x, y) in enumerate(origins):
+        placed = compound.points[len(linear) * index:len(linear) * (index + 1)]
+        assert placed == [(px + x, py + y, pz) for px, py, pz in linear]
 
 
 def test_font_size_change_is_a_separate_key_and_memo_spans_items(glyph_host, monkeypatch):
@@ -704,6 +723,61 @@ def test_3d_text_progress_ticks_on_time_with_a_plain_label(monkeypatch):
     assert [event["label"] for event in events] == [
         "Building 3D text 0/4", "Building 3D text 1/4", "Building 3D text 2/4",
         "Building 3D text 3/4", "Building 3D text 4/4"]
+
+
+def test_located_glyph_preserves_world_shape_and_independent_edit_after_reopen(
+        tmp_path, freecadcmd, freecad_user_home):
+    import os
+    import subprocess
+
+    script = tmp_path / "glyph_placements.py"
+    proof = tmp_path / "glyph_result.txt"
+    script.write_text(
+        """from pathlib import Path
+import os, sys
+import FreeCAD as App, Part
+sys.path.insert(0, os.environ["PDF_GLYPH_SRC"])
+import PDFImporterCore as core
+root = Path(os.environ["PDF_GLYPH_TMP"])
+glyph = Part.makeCylinder(2, 1).toNurbs()
+positions = [(1., 2., .25), (7., 4., .25), (18., -2., .25)]
+doc = App.newDocument()
+for n, origin in enumerate(positions):
+    placed = core._text3d_translated_glyph_copy(glyph, origin)
+    assert placed.isPartner(glyph)
+    obj = doc.addObject("Part::Feature", "Glyph" + str(n))
+    obj.Shape = placed
+    obj.addProperty("App::PropertyString", "PDFSourceItemId")
+    obj.PDFSourceItemId = "span-" + str(n)
+def check(doc):
+    for n, origin in enumerate(positions):
+        obj = doc.getObject("Glyph" + str(n))
+        assert obj.PDFSourceItemId == "span-" + str(n)
+        assert abs(obj.Shape.Volume - glyph.Volume) < 1e-9
+        for vertex, source in zip(obj.Shape.Vertexes, glyph.Vertexes, strict=True):
+            assert (vertex.Point - source.Point - App.Vector(*origin)).Length < 1e-9
+        for edge, source in zip(obj.Shape.Edges, glyph.Edges, strict=True):
+            a, b = edge.ParameterRange
+            assert (edge.valueAt((a+b)/2) - source.valueAt((a+b)/2) - App.Vector(*origin)).Length < 1e-9
+check(doc)
+doc.saveAs(str(root / "glyphs.FCStd"))
+App.closeDocument(doc.Name)
+doc = App.openDocument(str(root / "glyphs.FCStd"))
+check(doc)
+neighbor = doc.Glyph1.Shape.CenterOfMass
+placement = doc.Glyph0.Placement
+placement.Base = placement.Base + App.Vector(9, 4, 0)
+doc.Glyph0.Placement = placement
+doc.recompute()
+assert (neighbor - doc.Glyph1.Shape.CenterOfMass).Length < 1e-9
+(root / "glyph_result.txt").write_text("verified", encoding="utf8")
+""", encoding="utf8")
+    env = dict(os.environ, PDF_GLYPH_SRC=str(SRC_DIR), PDF_GLYPH_TMP=str(tmp_path),
+               FREECAD_USER_HOME=str(freecad_user_home))
+    result = subprocess.run([freecadcmd, str(script)], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            timeout=90, check=False)
+    assert proof.is_file(), result.stdout.decode(errors="replace")[-2000:]
 
 
 if __name__ == "__main__":

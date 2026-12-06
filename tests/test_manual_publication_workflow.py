@@ -59,6 +59,16 @@ class ManualPublicationWorkflowTest(unittest.TestCase):
         self.assertIn('Upload validated shape pack for inspection',text)
         self.assertIn('ref: ${{ inputs.tag || github.ref }}',text)
         self.assertIn('--target "$(git rev-parse HEAD)"',text)
+    def test_tested_installer_digest_checked_before_publication(self):
+        workflow = (ROOT / '.github/workflows/auto-release.yml').read_text(encoding='utf-8')
+        mint = block(workflow, 'Create or verify exact tag and release', kind='step')
+        self.assertIn('TESTED_ASSET_SHA256: ${{ inputs.tested_asset_sha256 }}', mint)
+        check, publish = mint.split('python scripts/publish_release.py', 1)
+        self.assertIn('sha256sum "$SETUP"', check)
+        self.assertIn('if [[ "$actual_sha" != "${TESTED_ASSET_SHA256,,}" ]]; then', check)
+        self.assertIn('exit 1', check)
+        self.assertIn('--asset "${SETUP}"', publish)
+
     def test_push_pr_validation_remains(self):
         text=(ROOT/'.github/workflows/fc-pdfimporter-ci.yml').read_text(encoding='utf-8')
         self.assertIn('push:',text);self.assertIn('pull_request:',text)

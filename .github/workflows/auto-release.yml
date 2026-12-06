@@ -23,6 +23,10 @@ on:
         description: 'Publish validated assets after all current work and native checks are complete; false builds only.'
         type: boolean
         default: false
+      tested_asset_sha256:
+        description: Optional SHA-256 of the installer tested in FreeCAD. Publication stops if it differs.
+        type: string
+        default: ''
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -256,6 +260,7 @@ jobs:
         id: mint
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TESTED_ASSET_SHA256: ${{ inputs.tested_asset_sha256 }}
         run: |
           set -e
           VERSION="v${{ steps.version.outputs.version }}"
@@ -264,6 +269,13 @@ jobs:
           ATTESTATION="dist/FreeCAD-PDF-Importer-Setup_v${{ steps.version.outputs.version }}.attestation.json"
           NOTES="Automated immutable release from main. Run $(basename "${SETUP}") for Windows setup, or extract ${ZIP} into the FreeCAD Mod folder. The attestation binds Setup.exe to the exact canonical ZIP and pinned compiler tree."
 
+          if [[ -n "$TESTED_ASSET_SHA256" ]]; then
+            actual_sha=$(sha256sum "$SETUP" | cut -d ' ' -f1)
+            if [[ "$actual_sha" != "${TESTED_ASSET_SHA256,,}" ]]; then
+              echo '::error::Release installer differs from the installer tested in FreeCAD.'
+              exit 1
+            fi
+          fi
           python scripts/publish_release.py \
             --repo "${GITHUB_REPOSITORY}" \
             --tag "${VERSION}" \

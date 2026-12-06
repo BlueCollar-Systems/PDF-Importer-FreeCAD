@@ -3492,13 +3492,16 @@ def _apply_style(
                 try:
                     proof = json.loads(getattr(obj, "PDFSourceFillBoundaryJSON", "{}"))
                     winding_fill = bool(getattr(obj, "PDFWindingRuleFillJSON", ""))
-                    if winding_fill or proof.get("policy") in {
+                    visual_fill = bool(getattr(obj, "PDFVisualFillJSON", ""))
+                    if winding_fill or visual_fill or proof.get("policy") in {
                             "close_connected_pdf_fill", "retain_exact_closed_pdf_fill"}:
                         # This face boundary is fill only; any genuine source
                         # stroke is a separate styled object, including caps.
                         # Persisted provenance also applies this on GUI reopen.
-                        # A winding-rule fill's cell edges are never a stroke.
+                        # A winding-rule fill's cell edges and a polygonal
+                        # fill's polygon edges are never a stroke.
                         display_kind = ("winding-rule fill" if winding_fill
+                                        else "polygonal winding fill" if visual_fill
                                         else "implicit fill" if proof["policy"] == "close_connected_pdf_fill"
                                         else "fill-only")
                         try:

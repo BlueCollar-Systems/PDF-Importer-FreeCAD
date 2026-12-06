@@ -235,3 +235,17 @@ def test_the_summary_and_the_operator_line_name_the_polygonal_fill():
         "kind": "fill", "source_paint_order": 7, "page_number": 3, "delivered": "polygonal_fill",
         "reason": EDGE_LIMIT_REFUSAL})
     assert "drawn as a polygonal winding fill" in line
+
+
+def test_a_polygonal_fill_is_shown_shaded_so_its_polygon_edges_never_read_as_a_stroke():
+    from test_source_fill_boundary_fc import Object
+
+    class View:
+        DisplayMode = "Flat Lines"
+
+    obj = Object("PDF_Visual_Fill", "Part::Feature")
+    obj.ViewObject = View()
+    obj.Shape = SimpleNamespace(Faces=[], Solids=[])
+    obj.PDFVisualFillJSON = json.dumps({"representation": "polygonal_winding_fill"})
+    core._apply_style(obj, None, (0.9, 0.1, 0.1), None, None, core.ImportOptions())
+    assert obj.ViewObject.DisplayMode == "Shaded"

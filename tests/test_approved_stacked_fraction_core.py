@@ -25,8 +25,9 @@ from pdfcadcore import primitive_extractor  # noqa: E402
 # before anything derives from the text dictionary. A span whose raw glyph
 # codes are not proven is left byte for byte as MuPDF delivered it, so no
 # September 21 merges round-cap/synthetic spacing/batch improvements.
+# Rotated neighboring dimensions must retain separate integer and fraction runs.
 REVIEWED_COMBINED_SUCCESSOR_SHA256 = (
-    "8602183cab654fdeadbf0319329f258df8c0d071b3ef22af2cdd2ca366170e2f"
+    "e0c1e456b3cb8b67b3159bc663eaaeeec8e10686b2672df15b04ae3e6a8f9e20"
 )
 
 

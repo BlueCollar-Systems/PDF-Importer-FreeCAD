@@ -208,6 +208,70 @@ def _prove_simple(contour, cancel):
             separate(a, b, allowed)
 
 
+def visual_closed_curve_fill(commands, even_odd, part, transform, scale):
+    """Build a display-only winding fill when the exact simple face is unproved.
+
+    Qt resolves crossings using the requested PDF winding rule. Its simplified
+    boundary is polygonal. Keep that representation separate from the source
+    cubic stroke and never use it as a source-exact boundary or for extrusion.
+    """
+    if (type(even_odd) is not bool or not commands or len(commands) > 4096
+            or not any(k == "c" for k, _ in commands)):
+        return None
+    origin = commands[0][1][0]
+    end = origin
+    for kind, points in commands:
+        if kind not in ("l", "c") or points[0] != end:
+            return None
+        end = points[-1]
+    if end != origin:
+        return None
+
+    from PySide import QtCore, QtGui
+
+    # Work in local PDF coordinates. Two working units per PDF point retain
+    # curves at print resolution independently of the model units and origin.
+    factor = 2.0
+    path = QtGui.QPainterPath(QtCore.QPointF(0.0, 0.0))
+    path.setFillRule(QtCore.Qt.OddEvenFill if even_odd else QtCore.Qt.WindingFill)
+    for kind, points in commands:
+        work = [factor * (v - base) for point in points[1:]
+                for v, base in zip(point, origin, strict=True)]
+        if kind == "c":
+            path.cubicTo(*work)
+        else:
+            path.lineTo(*work)
+    path.closeSubpath()
+    rings = path.simplified().toSubpathPolygons()
+    if not rings or sum(len(ring) for ring in rings) > 32768:
+        return None
+    wires = []
+    regions = []
+    for ring in rings:
+        points = [(p.x() / factor, p.y() / factor) for p in ring]
+        if len(points) < 4 or points[0] != points[-1]:
+            return None
+        area = abs(math.fsum(a[0] * b[1] - b[0] * a[1]
+                             for a, b in zip(points, points[1:], strict=False)) / 2)
+        region = QtGui.QPainterPath()
+        region.addPolygon(ring)
+        regions.append((area, region))
+        native = [transform((x + origin[0], y + origin[1])) for x, y in points]
+        wires.append(part.makePolygon(native))
+    face = part.makeFace(wires, "Part::FaceMakerBullseye")
+    # The simplified path has odd-even topology. Disconnected painted lobes
+    # may have opposite orientations, so count containment, not orientation.
+    expected = math.fsum(
+        -area if sum(other_area > area and outer.contains(region)
+                     for other_area, outer in regions) % 2 else area
+        for area, region in regions
+    ) * scale * scale
+    if (not face.Faces or not face.isValid() or not expected > 0
+            or not math.isclose(face.Area, expected, rel_tol=1e-6, abs_tol=1e-8)):
+        return None
+    return face
+
+
 def _region(shape, context):
     if shape is None or shape.isNull():
         return None

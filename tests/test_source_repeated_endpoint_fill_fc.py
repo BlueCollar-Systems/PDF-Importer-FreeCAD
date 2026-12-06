@@ -53,6 +53,16 @@ def page_host(monkeypatch):
     return observed
 
 
+def test_explicitly_closed_fill_uses_ordinary_face_without_visual_fallback(monkeypatch):
+    import PDFSourceFill
+
+    page_host(monkeypatch)
+    def unexpected(*args):
+        pytest.fail("an explicitly closed path was sent for approximate visual delivery")
+    monkeypatch.setattr(PDFSourceFill, "visual_closed_curve_fill", unexpected)
+    fixture.import_page([triangle(kind="fs", close=True)], fixture.options(hatch_to_faces=True))
+
+
 @pytest.mark.parametrize("kind", ["f", "fs"])
 @pytest.mark.parametrize("close", [False, None])
 @pytest.mark.parametrize("rule", [False, True])

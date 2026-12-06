@@ -291,6 +291,17 @@ def test_finished_import_with_a_stepped_down_drawing_item_says_so(ui):
     assert len(warning_boxes()) == 1
 
 
+def test_finished_import_with_a_polygonal_fill_counts_it_apart_from_plain_lines(ui):
+    extra = {"geometry_items_degraded": {"total": 1, "delivered_as_outline": 0, "partly_delivered": 0,
+                                         "skipped": 0, "delivered_as_polygonal_fill": 1, "pages": [1]}}
+    opts = options()
+    opts._last_import_report_path = written_report(ui.tmp, extra)
+    text = ui.command.show_import_result(opts)
+    assert ("1 drawing item could not be built as requested (page 1): 0 drawn as plain lines instead, "
+            "1 drawn as polygonal fills, 0 left out.") in text
+    assert len(warning_boxes()) == 1
+
+
 def test_finished_import_with_a_picture_left_out_says_so(ui):
     extra = {"picture_items_degraded": {"total": 1, "skipped": 1, "pages": [1]}}
     opts = options()

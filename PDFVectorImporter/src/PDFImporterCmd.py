@@ -370,10 +370,12 @@ def _degrade_sentences(extra):
         outlined = int(geometry.get("delivered_as_outline", 0) or 0)
         partial = int(geometry.get("partly_delivered", 0) or 0)
         skipped = int(geometry.get("skipped", 0) or 0)
+        polygonal = int(geometry.get("delivered_as_polygonal_fill", 0) or 0)
         sentences.append(
-            "%s could not be built as requested%s: %d drawn as plain lines instead%s, "
+            "%s could not be built as requested%s: %d drawn as plain lines instead%s%s, "
             "%d left out."
             % (_plural(total, "drawing item"), _pages_text(geometry.get("pages")), outlined,
+               ", %d drawn as polygonal fills" % polygonal if polygonal else "",
                ", %d only partly drawn" % partial if partial else "", skipped))
     pictures = extra.get("picture_items_degraded")
     if isinstance(pictures, dict) and int(pictures.get("total", 0) or 0) > 0:

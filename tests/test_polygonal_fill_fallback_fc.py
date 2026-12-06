@@ -96,6 +96,22 @@ def test_when_no_polygonal_fill_is_built_the_refused_fill_steps_down_as_before(h
     assert len(document.named("Wire")) == 1                             # the next item on the page
 
 
+def test_once_the_pages_self_crossing_fill_time_is_used_up_no_polygonal_fill_is_tried(host, monkeypatch):
+    # The polygonal fill shares the page's self-crossing fill time: a heavy page
+    # whose budget is spent steps the rest down instead of risking its timeout.
+    _refuse_self_crossing_face(monkeypatch)
+    _painter_refuses_by_edge_limit(monkeypatch)
+    monkeypatch.setattr(core, "WINDING_FILL_PAGE_SECONDS", 0.0)
+    calls = _visual_fill(monkeypatch, None)
+    document, opts, _group = _import(_row())
+    assert calls == []
+    assert not document.named("PDF_Visual_Fill")
+    block = opts._report_extra["geometry_items_degraded"]
+    assert (block["total"], block["delivered_as_outline"]) == (1, 1)
+    entry, = block["items"]
+    assert "used up" in entry["reason"]
+
+
 # close=True: an explicit close operator changes nothing here. The ordinary face
 # and the winding painter were both tried first (Codex's e84b603 guard protected
 # that order when the visual fill ran before them; as a fallback it is not needed).

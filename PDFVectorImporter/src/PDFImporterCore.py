@@ -14500,11 +14500,18 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                             # reported as a step-down. Built from the whole source
                             # paint, so only for its single subpath. Otherwise, or
                             # when that cannot be built, it steps down as before.
-                            if len(wires_edges) != 1:
+                            # It shares the page's self-crossing fill time: once
+                            # that is used up, a heavy page steps the rest down
+                            # rather than risk its import timeout.
+                            if len(wires_edges) != 1 or not winding_fill_page_left[0] > 0:
                                 raise
-                            obj, visual_receipt = _make_visual_fill_obj(
-                                path_group, fc_doc, lambda point: _to_fc(point, page_h, opts, scale),
-                                scale, source_sha, page_num)
+                            visual_started = time.monotonic()
+                            try:
+                                obj, visual_receipt = _make_visual_fill_obj(
+                                    path_group, fc_doc, lambda point: _to_fc(point, page_h, opts, scale),
+                                    scale, source_sha, page_num)
+                            finally:
+                                winding_fill_page_left[0] -= time.monotonic() - visual_started
                             if obj is None:
                                 raise
                             visual_reason = _geometry_failure_reason(winding_failure)

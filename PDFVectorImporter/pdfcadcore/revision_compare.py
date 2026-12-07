@@ -60,6 +60,10 @@ class CompareConfig:
     tol_pt: float = 0.5
     #: Largest displacement still reported as a move (3 in of paper).
     move_max_pt: float = 216.0
+    #: A longer move counts when this many items share it (a moved view)...
+    group_move_min_items: int = 5
+    #: ...up to this far (20 in of paper).
+    group_move_max_pt: float = 1440.0
     #: Changes closer than this share one change area.
     group_gap_pt: float = 18.0
     #: Padding added around each change area's bbox.
@@ -296,6 +300,7 @@ _SHEET_LABELS: Tuple[Tuple[int, "re.Pattern[str]"], ...] = (
 )
 _OF_COUNT = re.compile(r"^\s*([A-Z0-9][A-Z0-9.\-]*)\s+OF\s+\d+\s*$", re.I)
 _DATE = re.compile(r"^\d{1,4}[/.\-]\d{1,2}[/.\-]\d{1,4}$")
+_REV_TOKEN = re.compile(r"^(?:REV|REVISION|R)\b\.?\s*[-.#:]?\s*[0-9A-Z]{0,2}$|^REV[-.]?\d", re.I)
 _SHEET_SHAPE = re.compile(r"^[A-Z]{1,3}[-.]?\d{1,4}(?:[.\-]\d{1,3})?[A-Z]?$")
 _NOT_IDS = {"OF", "AND", "THE", "SEE", "NTS", "N.T.S.", "TBD", "VARIES", "AS NOTED",
             "SCALE", "DATE", "REV", "NONE", "NO", "BY", "TITLE", "SIZE"}
@@ -321,7 +326,7 @@ def _valid_sheet_value(value: str) -> bool:
     v = (value or "").strip().strip(":#").strip()
     if not v or len(v) > 20 or len(v.split()) > 3:
         return False
-    if v.upper() in _NOT_IDS or _DATE.match(v):
+    if v.upper() in _NOT_IDS or _DATE.match(v) or _REV_TOKEN.match(v):
         return False
     if re.search(r"\d", v):
         return True
@@ -471,17 +476,17 @@ def pair_sheets(old_ids: Sequence[SheetId], new_ids: Sequence[SheetId]) -> List[
     smaller = max(1, min(n_old, n_new))
 
     pairs: List[Dict[str, Any]] = []
-    if not common or len(common) * 2 < smaller:
+    # When few numbers match, an unmatched number is more likely misread than
+    # a sheet that exists on one side only: those pages pair by page instead.
+    weak = len(common) * 2 < smaller
+    if not common:
         # Sheet numbers do not explain the sets: pair everything by index.
         if not old_map or not new_map:
             why = "no usable sheet number was read on " + (
                 "either revision" if not old_map and not new_map
                 else ("the old revision" if not old_map else "the new revision"))
-        elif not common:
-            why = "the sheet numbers read on the two revisions do not match"
         else:
-            why = ("too few sheet numbers matched between the revisions "
-                   f"({len(common)} of {smaller})")
+            why = "the sheet numbers read on the two revisions do not match"
         for i in range(max(n_old, n_new)):
             oi = i if i < n_old else None
             ni = i if i < n_new else None
@@ -514,8 +519,10 @@ def pair_sheets(old_ids: Sequence[SheetId], new_ids: Sequence[SheetId]) -> List[
     new_keys = {sid.key for sid in new_ids if sid.key}
     only_new = [i for i in rest_new if new_ids[i].key in new_map and new_ids[i].key not in old_keys]
     only_old = [i for i in rest_old if old_ids[i].key in old_map and old_ids[i].key not in new_keys]
-    if n_old == 1 and n_new == 1 and only_new and only_old:
-        only_new, only_old = [], []  # one-sheet files: same drawing, renumbered or misread
+    if weak or (n_old == 1 and n_new == 1 and only_new and only_old):
+        # Few numbers matched (likely misread), or one-sheet files: same
+        # drawing, renumbered or misread. Pair the rest by page.
+        only_new, only_old = [], []
     loose_old = [i for i in rest_old if i not in only_old]
     loose_new = [i for i in rest_new if i not in only_new]
     # Pages without a usable number pair by index among themselves.
@@ -537,6 +544,8 @@ def pair_sheets(old_ids: Sequence[SheetId], new_ids: Sequence[SheetId]) -> List[
                                                  else f"sheet number {new_ids[ni].value} not unique"))
         if not why:
             why.append(f"sheet numbers differ ({old_ids[oi].value} / {new_ids[ni].value})")
+        if weak:
+            why.append(f"only {len(common)} of {smaller} sheet numbers matched between the revisions")
         pairs.append({"old_index": oi, "new_index": ni, "paired_by": "page_index",
                       "pair_note": "paired by page number: " + "; ".join(why)})
     for ni in only_new + loose_new:
@@ -886,23 +895,53 @@ def _align(old_geo, old_ph, new_geo, new_ph, old_size, new_size, cfg: CompareCon
     index = _AnchorIndex(new_geo, new_ph, max(4.0 * score_tol, 2.0))
     s_geo = _sample(old_geo, 600)
     s_ph = _sample(old_ph, 400)
-    best_name, best_xf, best_score = "identity", cands[0][1], -1.0
+    # The paper (border and title block) decides first: a drawing view that
+    # moved on the sheet is a change to report, not the alignment.
+    f_geo = _sample([g for g in old_geo if _is_furniture(g.box, ow, oh, g, tol)], 600)
+    f_ph = _sample([p for p in old_ph if _is_furniture(p.box, ow, oh, None, tol)], 400)
+    use_furniture = len(f_geo) + len(f_ph) >= 12
+
+    def rank(xf: _Xf) -> Tuple[float, float]:
+        whole = _score(xf, s_geo, s_ph, index, score_tol)
+        paper = _score(xf, f_geo, f_ph, index, score_tol) if use_furniture else whole
+        return (round(paper, 3), whole)
+
+    best_name, best_xf, best_rank = "identity", cands[0][1], (-1.0, -1.0)
     for name, xf in cands:
         if not (cfg.min_scale <= xf.s <= cfg.max_scale):
             continue
-        sc = _score(xf, s_geo, s_ph, index, score_tol)
-        if sc > best_score + 1e-9:
-            best_name, best_xf, best_score = name, xf, sc
-    # Refine on everything the winner lined up (removes sub-tolerance bias).
+        rk = rank(xf)
+        if rk > best_rank:
+            best_name, best_xf, best_rank = name, xf, rk
+    # Refine on what the winner lined up (removes sub-tolerance bias).
     if not best_xf.is_identity():
         pairs: List[Tuple[Point, Point]] = []
-        _score(best_xf, s_geo, s_ph, index, score_tol, collect=pairs)
+        if use_furniture:
+            _score(best_xf, f_geo, f_ph, index, score_tol, collect=pairs)
+        else:
+            _score(best_xf, s_geo, s_ph, index, score_tol, collect=pairs)
         fit = _robust_fit(pairs, tol) if len(pairs) >= 3 else None
         if fit is not None and cfg.min_scale <= fit.s <= cfg.max_scale:
-            sc = _score(fit, s_geo, s_ph, index, score_tol)
-            if sc >= best_score - 1e-9:
-                best_xf, best_score = fit, sc
-    return best_name, best_xf, max(best_score, 0.0)
+            rk = rank(fit)
+            if rk >= best_rank:
+                best_xf, best_rank = fit, rk
+    if use_furniture:
+        best_name += " (border and title block)"
+    return best_name, best_xf, max(best_rank[1], 0.0)
+
+
+def _is_furniture(box: BBox, w: float, h: float, geo: Optional[_Geo], tol: float) -> bool:
+    """Border and title block: the parts of a sheet fixed to the paper."""
+    cx, cy = _center(box)
+    if cx >= 0.80 * w or cy >= 0.85 * h:
+        return True
+    if geo is not None and geo.kind in ("line", "rect", "polyline", "shape"):
+        for a, b in _edges(geo.pts):
+            if abs(a[1] - b[1]) <= tol and abs(a[0] - b[0]) >= 0.5 * w:
+                return True
+            if abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) >= 0.5 * h:
+                return True
+    return False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1047,9 +1086,17 @@ def _wanted_cells(items: Sequence[_Geo], cell: float, pad: float) -> _Grid:
     return grid
 
 
-def _vote_moves(left: Sequence[Any], right: Sequence[Any], cand_pairs: List[Tuple[int, int, float, float]],
-                tol: float) -> List[Tuple[int, int, float, float]]:
-    """Pick one-to-one moves, most common displacement first."""
+def _vote_moves(cand_pairs: List[Tuple[int, int, float, float]], tol: float,
+                cfg: CompareConfig, proven: Optional[List[Point]] = None
+                ) -> List[Tuple[int, int, float, float]]:
+    """Pick one-to-one moves, most common displacement first.
+
+    A displacement up to ``move_max_pt`` is a move for a single item. A longer
+    one counts only when at least ``group_move_min_items`` items share it: a
+    whole view moved on the sheet. ``proven`` displacements (from line work
+    that moved as a view) admit the view's text as well; accepted long
+    displacements are appended to it.
+    """
     buckets: Dict[Tuple[int, int], List[Tuple[int, int, float, float]]] = defaultdict(list)
     q = max(2.0 * tol, 0.5)
     for c in cand_pairs:
@@ -1057,7 +1104,18 @@ def _vote_moves(left: Sequence[Any], right: Sequence[Any], cand_pairs: List[Tupl
     used_l = set()
     used_r = set()
     out = []
-    for _key, group in sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+    near2 = cfg.move_max_pt ** 2
+    for _key, group in sorted(buckets.items(), key=lambda kv: (-len({c[0] for c in kv[1]}), kv[0])):
+        dx0, dy0 = group[0][2], group[0][3]
+        far = dx0 * dx0 + dy0 * dy0 > near2
+        if far:
+            free = {c[0] for c in group if c[0] not in used_l}
+            known = proven is not None and any(
+                abs(p[0] - dx0) <= 2 * q and abs(p[1] - dy0) <= 2 * q for p in proven)
+            if len(free) < cfg.group_move_min_items and not known:
+                continue
+            if proven is not None and not known:
+                proven.append((dx0, dy0))
         for i, j, dx, dy in sorted(group, key=lambda c: c[2] * c[2] + c[3] * c[3]):
             if i in used_l or j in used_r:
                 continue
@@ -1101,7 +1159,8 @@ def _move_words(dx: float, dy: float) -> str:
     return f"moved {dist:.1f} pt ({dist / PT_PER_IN:.2f} in on the sheet): " + ", ".join(parts)
 
 
-def _diff_geometry(old: List[_Geo], new: List[_Geo], cfg: CompareConfig) -> List[Dict[str, Any]]:
+def _diff_geometry(old: List[_Geo], new: List[_Geo], cfg: CompareConfig,
+                   proven: Optional[List[Point]] = None) -> List[Dict[str, Any]]:
     tol = cfg.tol_pt
     cell = max(4.0 * tol, 2.0)
     grid = _Grid(cell)
@@ -1145,30 +1204,39 @@ def _diff_geometry(old: List[_Geo], new: List[_Geo], cfg: CompareConfig) -> List
     # Same shape, displaced as a whole: a move, not remove + add.
     cands: List[Tuple[int, int, float, float]] = []
     if rem and add:
-        mgrid = _Grid(max(cfg.move_max_pt, cell))
+        reach = max(cfg.move_max_pt, cfg.group_move_max_pt)
+        q = max(4.0 * tol, 1.0)
+
+        def sig(g: _Geo, dw: int = 0, dh: int = 0) -> Tuple[str, int, int, int]:
+            return (g.kind, len(g.pts), int(round((g.box[2] - g.box[0]) / q)) + dw,
+                    int(round((g.box[3] - g.box[1]) / q)) + dh)
+
+        by_sig: Dict[Tuple[str, int, int, int], List[int]] = defaultdict(list)
         for j in add:
-            mgrid.add_point(new[j].mid(), j)
-        mm2 = cfg.move_max_pt ** 2
+            by_sig[sig(new[j])].append(j)
         for i in rem:
             a = old[i]
             ca = a.mid()
-            for j in mgrid.query((ca[0] - cfg.move_max_pt, ca[1] - cfg.move_max_pt,
-                                  ca[0] + cfg.move_max_pt, ca[1] + cfg.move_max_pt)):
-                b = new[j]
-                if b.kind != a.kind or len(b.pts) != len(a.pts):
-                    continue
-                if abs((b.box[2] - b.box[0]) - (a.box[2] - a.box[0])) > 2 * tol:
-                    continue
-                if abs((b.box[3] - b.box[1]) - (a.box[3] - a.box[1])) > 2 * tol:
-                    continue
-                cb = b.mid()
-                dx, dy = cb[0] - ca[0], cb[1] - ca[1]
-                d2 = dx * dx + dy * dy
-                if d2 <= tol * tol or d2 > mm2:
-                    continue
-                if _same_geo(a, b, tol, off=(dx, dy)):
+            local = []
+            for dw in (-1, 0, 1):
+                for dh in (-1, 0, 1):
+                    for j in by_sig.get(sig(a, dw, dh), ()):
+                        b = new[j]
+                        if abs((b.box[2] - b.box[0]) - (a.box[2] - a.box[0])) > 2 * tol:
+                            continue
+                        if abs((b.box[3] - b.box[1]) - (a.box[3] - a.box[1])) > 2 * tol:
+                            continue
+                        cb = b.mid()
+                        dx, dy = cb[0] - ca[0], cb[1] - ca[1]
+                        d2 = dx * dx + dy * dy
+                        if d2 <= tol * tol or d2 > reach * reach:
+                            continue
+                        local.append((d2, j, dx, dy))
+            local.sort()
+            for _d2, j, dx, dy in local[:40]:
+                if _same_geo(a, new[j], tol, off=(dx, dy)):
                     cands.append((i, j, dx, dy))
-    moves = _vote_moves(old, new, cands, tol) if cands else []
+    moves = _vote_moves(cands, tol, cfg, proven) if cands else []
     moved_old = {m[0] for m in moves}
     moved_new = {m[1] for m in moves}
 
@@ -1225,7 +1293,8 @@ def _rot_close(a: float, b: float, limit: float = 3.0) -> bool:
     return d <= limit
 
 
-def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig) -> List[Dict[str, Any]]:
+def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig,
+               proven: Optional[List[Point]] = None) -> List[Dict[str, Any]]:
     tol = cfg.tol_pt
     used_o = [False] * len(old)
     used_n = [False] * len(new)
@@ -1307,20 +1376,23 @@ def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig) -> Li
                         "bbox": _rb(_union(a.box, b.box)), "old_bbox": _rb(a.box),
                         "new_bbox": _rb(b.box)})
 
-    # 4. Same text somewhere nearby: a move.
-    mm2 = cfg.move_max_pt ** 2
+    # 4. Same text somewhere nearby (or moved with its whole view): a move.
+    reach2 = max(cfg.move_max_pt, cfg.group_move_max_pt) ** 2
     move_cands = []
     for i, a in enumerate(old):
         if used_o[i]:
             continue
+        local = []
         for j in by_key.get(a.key, ()):
             b = new[j]
             if used_n[j] or not _rot_close(a.rot, b.rot):
                 continue
             dx, dy = b.org[0] - a.org[0], b.org[1] - a.org[1]
-            if dx * dx + dy * dy <= mm2:
-                move_cands.append((i, j, dx, dy))
-    for i, j, dx, dy in _vote_moves(old, new, move_cands, tol):
+            if dx * dx + dy * dy <= reach2:
+                local.append((dx * dx + dy * dy, j, dx, dy))
+        local.sort()
+        move_cands.extend((i, j, dx, dy) for _d2, j, dx, dy in local[:40])
+    for i, j, dx, dy in _vote_moves(move_cands, tol, cfg, list(proven or [])):
         used_o[i] = True
         used_n[j] = True
         a, b = old[i], new[j]
@@ -1584,12 +1656,13 @@ def compare_page_pair(old_page, new_page, cfg: Optional[CompareConfig] = None,
     del old_geo, old_ph
 
     changes: List[Dict[str, Any]] = []
-    changes.extend(_diff_text(old_ph_t, new_ph, cfg))
+    proven: List[Point] = []  # long moves the line work proved (moved views)
     if max(len(old_geo_t), len(new_geo)) > cfg.max_geometry_items:
         warnings.append(f"too many vector items to compare line work "
                         f"({max(len(old_geo_t), len(new_geo))}); only text was compared")
     else:
-        changes.extend(_diff_geometry(old_geo_t, new_geo, cfg))
+        changes.extend(_diff_geometry(old_geo_t, new_geo, cfg, proven))
+    changes[:0] = _diff_text(old_ph_t, new_ph, cfg, proven)
     n_old_img = n_new_img = 0
     if cfg.compare_images:
         old_img = _images(old_page, old_digests if old_digests is not None else {})

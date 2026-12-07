@@ -25,11 +25,13 @@ W, H = 1224.0, 792.0  # 17 x 11 in sheet
 
 
 def _draw_sheet(page, *, sheet="E-1", member="W8x31", hole_x=200.0, dim="2'-6\"",
-                add_line=False, drop_line=False, shift=(0.0, 0.0), k=1.0, title=True):
+                add_line=False, drop_line=False, shift=(0.0, 0.0), k=1.0, title=True,
+                view=(0.0, 0.0)):
     dx, dy = shift
+    vx, vy = 0.0, 0.0  # extra offset of the beam view only (paper stays put)
 
     def P(x, y):
-        return pymupdf.Point(x * k + dx, y * k + dy)
+        return pymupdf.Point((x + vx) * k + dx, (y + vy) * k + dy)
 
     def line(a, b, w=0.8):
         page.draw_line(P(*a), P(*b), color=(0, 0, 0), width=w * k)
@@ -52,6 +54,7 @@ def _draw_sheet(page, *, sheet="E-1", member="W8x31", hole_x=200.0, dim="2'-6\""
         text(970, 750, sheet, 16)
         text(1058, 745, "DATE: 2026-12-07", 8)
     # Beam elevation with its member size and piece mark.
+    vx, vy = view
     page.draw_rect(pymupdf.Rect(P(100, 300), P(700, 340)), color=(0, 0, 0), width=0.8 * k)
     text(360, 290, member, 10)
     text(110, 290, "EX101", 10)
@@ -65,6 +68,7 @@ def _draw_sheet(page, *, sheet="E-1", member="W8x31", hole_x=200.0, dim="2'-6\""
     line((700, 372), (700, 388), 0.4)
     width = pymupdf.get_text_length(dim, fontname="helv", fontsize=9)
     text(400 - width / 2, 376, dim, 9)
+    vx, vy = 0.0, 0.0
     text(100, 470, "NOTES:", 9)
     text(100, 484, "1. ALL BOLTS 3/4\" DIA A325-N UNLESS NOTED.", 8)
     text(100, 497, "2. FICTIONAL TEST DATA, JOB D042.", 8)
@@ -208,6 +212,21 @@ def test_re_plotted_at_half_size_reports_no_changes(tmp_path):
     (pair,) = result["pairs"]
     assert pair["changes"] == [], pair["changes"][:5]
     assert pair["alignment"]["scale"] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_view_moved_on_fixed_paper_is_reported_as_moves(tmp_path):
+    # The beam view moves 300 pt (more than the 3 in single-item limit) while
+    # the border and title block stay put: the paper decides the alignment
+    # and the view's line work and text are reported as moved, together.
+    result = _compare(tmp_path, [{}], [{"view": (300.0, 40.0)}])
+    (pair,) = result["pairs"]
+    assert pair["alignment"]["dx"] == 0.0 and pair["alignment"]["dy"] == 0.0
+    assert "border and title block" in pair["alignment"]["method"]
+    kinds = set(_kinds(pair))
+    assert kinds == {"geometry_moved", "text_moved"}, sorted(kinds)
+    assert {tuple(c["move"]) for c in pair["changes"]} == {(300.0, 40.0)}
+    texts = sorted(c["old"] for c in pair["changes"] if c["kind"] == "text_moved")
+    assert texts == ["2'-6\"", "EX101", "W8x31"]
 
 
 def test_combined_edits_group_into_separate_areas(tmp_path):
@@ -369,6 +388,9 @@ def test_sheet_id_label_value_to_the_right_below_and_same_line():
     assert rc.read_sheet_id_from_lines(shaped, w, h).value == "A2.1"
     # Labels away from the title block zones are notes, not the sheet number.
     assert rc.read_sheet_id_from_lines([_line("SHEET NO. E-9", 100, 100, 180, 109)], w, h).value == ""
+    # A revision mark is never a sheet number.
+    assert rc.read_sheet_id_from_lines([_line("SHEET: REV-0", 1000, 740, 1100, 749)], w, h).value == ""
+    assert rc.read_sheet_id_from_lines([_line("Rev-0", 1100, 740, 1140, 760, 20)], w, h).value == ""
     # A date is never a sheet number.
     assert rc.read_sheet_id_from_lines([_line("SHEET: 12/07/2026", 1000, 740, 1100, 749)], w, h).value == ""
 
@@ -393,10 +415,17 @@ def test_pairing_rules():
     assert [p["paired_by"] for p in pairs] == [
         "sheet_number", "sheet_number", "page_index", "page_index"]
     assert "not unique" in pairs[2]["pair_note"]
-    # Too few numbers match: everything pairs by page, and the note says why.
-    pairs = rc.pair_sheets(_ids("E-1", "", "", ""), _ids("E-1", "", "", ""))
-    assert [p["paired_by"] for p in pairs] == ["page_index"] * 4
-    assert "too few sheet numbers matched" in pairs[0]["pair_note"]
+    # Few numbers match: the matched sheet still pairs by number; the rest
+    # pair by page (an unmatched number is more likely misread), with a note.
+    pairs = rc.pair_sheets(_ids("E-1", "X1", "X2", "X3"), _ids("Y0", "Y1", "Y2", "E-1"))
+    got = [(p["old_index"], p["new_index"], p["paired_by"]) for p in pairs]
+    assert (0, 3, "sheet_number") in got
+    assert sorted(g for g in got if g[2] == "page_index") == [
+        (1, 1, "page_index"), (2, 2, "page_index"), (3, 0, "page_index")]
+    assert not [g for g in got if g[2].startswith("only_in")]
+    note = next(p["pair_note"] for p in pairs if p["old_index"] == 1)
+    assert "sheet numbers differ (X1 / Y1)" in note
+    assert "only 1 of 4 sheet numbers matched" in note
 
 
 def test_bbox_to_model_matches_extract_page_mapping():

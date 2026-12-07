@@ -13508,7 +13508,8 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
     layer_groups: Dict[str, object] = {}
     # PDF markups get their own group in every grouping choice except "none",
     # which keeps meaning no sub-groups: there they stay where they always were.
-    group_markups = opts.layer_mode != "none"
+    # Sub-groups need the page group (_make_group cannot add to the document).
+    group_markups = opts.layer_mode != "none" and top_group is not None
     markup_groups: Dict[str, object] = {}
 
     def _markup_parent():

@@ -1086,42 +1086,76 @@ def _wanted_cells(items: Sequence[_Geo], cell: float, pad: float) -> _Grid:
     return grid
 
 
-def _vote_moves(cand_pairs: List[Tuple[int, int, float, float]], tol: float,
-                cfg: CompareConfig, proven: Optional[List[Point]] = None
-                ) -> List[Tuple[int, int, float, float]]:
-    """Pick one-to-one moves, most common displacement first.
+def _consensus_moves(cands: List[Tuple[int, int, float, float]],
+                     partner: Callable[[int, float, float, set], Optional[Tuple[int, float, float]]],
+                     tol: float, cfg: CompareConfig, proven: Optional[List[Point]] = None
+                     ) -> List[Tuple[int, int, float, float]]:
+    """One-to-one moves, most widely shared displacement first.
 
-    A displacement up to ``move_max_pt`` is a move for a single item. A longer
-    one counts only when at least ``group_move_min_items`` items share it: a
-    whole view moved on the sheet. ``proven`` displacements (from line work
-    that moved as a view) admit the view's text as well; accepted long
-    displacements are appended to it.
+    ``cands`` are (left, right, dx, dy) look-alike pairs within reach. Each
+    displacement shared by two or more left items is tested against every
+    left item through ``partner`` (is there a look-alike right item at
+    ``left + d``?), so repeated identical shapes still find their own
+    partner. A displacement up to ``move_max_pt`` is a move even for one
+    item; a longer one needs ``group_move_min_items`` items (a whole view
+    moved on the sheet) or a match in ``proven``. Accepted long
+    displacements are appended to ``proven``.
     """
-    buckets: Dict[Tuple[int, int], List[Tuple[int, int, float, float]]] = defaultdict(list)
     q = max(2.0 * tol, 0.5)
-    for c in cand_pairs:
-        buckets[(int(round(c[2] / q)), int(round(c[3] / q)))].append(c)
-    used_l = set()
-    used_r = set()
-    out = []
     near2 = cfg.move_max_pt ** 2
-    for _key, group in sorted(buckets.items(), key=lambda kv: (-len({c[0] for c in kv[1]}), kv[0])):
-        dx0, dy0 = group[0][2], group[0][3]
-        far = dx0 * dx0 + dy0 * dy0 > near2
-        if far:
-            free = {c[0] for c in group if c[0] not in used_l}
-            known = proven is not None and any(
-                abs(p[0] - dx0) <= 2 * q and abs(p[1] - dy0) <= 2 * q for p in proven)
-            if len(free) < cfg.group_move_min_items and not known:
+    support: Dict[Tuple[int, int], set] = defaultdict(set)
+    acc: Dict[Tuple[int, int], List[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
+    for i, _j, dx, dy in cands:
+        key = (int(round(dx / q)), int(round(dy / q)))
+        support[key].add(i)
+        a = acc[key]
+        a[0] += dx
+        a[1] += dy
+        a[2] += 1.0
+    lefts = sorted({c[0] for c in cands})
+    used_l: set = set()
+    used_r: set = set()
+    out: List[Tuple[int, int, float, float]] = []
+
+    def known(dx: float, dy: float) -> bool:
+        return proven is not None and any(
+            abs(p[0] - dx) <= 2 * q and abs(p[1] - dy) <= 2 * q for p in proven)
+
+    shared = [k for k in support if len(support[k]) >= 2]
+    shared.sort(key=lambda k: (-len(support[k]), k))
+    for key in shared[:64]:
+        a = acc[key]
+        dx, dy = a[0] / a[2], a[1] / a[2]
+        got = []
+        taken = set(used_r)
+        for i in lefts:
+            if i in used_l:
                 continue
-            if proven is not None and not known:
-                proven.append((dx0, dy0))
-        for i, j, dx, dy in sorted(group, key=lambda c: c[2] * c[2] + c[3] * c[3]):
-            if i in used_l or j in used_r:
+            hit = partner(i, dx, dy, taken)
+            if hit is not None:
+                taken.add(hit[0])
+                got.append((i, hit[0], hit[1], hit[2]))
+        if not got:
+            continue
+        if dx * dx + dy * dy > near2:
+            if len(got) < cfg.group_move_min_items and not known(dx, dy):
                 continue
+            if proven is not None and not known(dx, dy):
+                proven.append((dx, dy))
+        for i, j, ddx, ddy in got:
             used_l.add(i)
             used_r.add(j)
-            out.append((i, j, dx, dy))
+            out.append((i, j, ddx, ddy))
+    # Single items: nearest look-alike within the plain move limit.
+    for i, j, dx, dy in sorted(cands, key=lambda c: c[2] * c[2] + c[3] * c[3]):
+        if i in used_l or j in used_r or dx * dx + dy * dy > near2:
+            continue
+        hit = partner(i, dx, dy, used_r)
+        if hit is None or hit[0] != j:
+            continue
+        used_l.add(i)
+        used_r.add(j)
+        out.append((i, j, hit[1], hit[2]))
     return out
 
 
@@ -1211,6 +1245,8 @@ def _diff_geometry(old: List[_Geo], new: List[_Geo], cfg: CompareConfig,
             return (g.kind, len(g.pts), int(round((g.box[2] - g.box[0]) / q)) + dw,
                     int(round((g.box[3] - g.box[1]) / q)) + dh)
 
+        # Bounded candidate list: memory stays flat on heavily edited sheets.
+        per_item = max(12, min(200, 150000 // max(1, len(rem))))
         by_sig: Dict[Tuple[str, int, int, int], List[int]] = defaultdict(list)
         for j in add:
             by_sig[sig(new[j])].append(j)
@@ -1233,10 +1269,30 @@ def _diff_geometry(old: List[_Geo], new: List[_Geo], cfg: CompareConfig,
                             continue
                         local.append((d2, j, dx, dy))
             local.sort()
-            for _d2, j, dx, dy in local[:40]:
-                if _same_geo(a, new[j], tol, off=(dx, dy)):
-                    cands.append((i, j, dx, dy))
-    moves = _vote_moves(cands, tol, cfg, proven) if cands else []
+            for _d2, j, dx, dy in local[:per_item]:
+                cands.append((i, j, dx, dy))
+    moves: List[Tuple[int, int, float, float]] = []
+    if cands:
+        agrid = _Grid(cell)
+        for j in add:
+            agrid.add_point(new[j].mid(), j)
+
+        def geo_partner(i: int, dx: float, dy: float, taken: set) -> Optional[Tuple[int, float, float]]:
+            a = old[i]
+            ca = a.mid()
+            t = (ca[0] + dx, ca[1] + dy)
+            r = 2.0 * tol
+            for j in agrid.query((t[0] - r, t[1] - r, t[0] + r, t[1] + r)):
+                b = new[j]
+                if j in taken or b.kind != a.kind or len(b.pts) != len(a.pts):
+                    continue
+                cb = b.mid()
+                off = (cb[0] - ca[0], cb[1] - ca[1])
+                if _same_geo(a, b, tol, off=off):
+                    return j, off[0], off[1]
+            return None
+
+        moves = _consensus_moves(cands, geo_partner, tol, cfg, proven)
     moved_old = {m[0] for m in moves}
     moved_new = {m[1] for m in moves}
 
@@ -1378,6 +1434,7 @@ def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig,
 
     # 4. Same text somewhere nearby (or moved with its whole view): a move.
     reach2 = max(cfg.move_max_pt, cfg.group_move_max_pt) ** 2
+    per_item = max(12, min(200, 150000 // max(1, used_o.count(False))))
     move_cands = []
     for i, a in enumerate(old):
         if used_o[i]:
@@ -1391,8 +1448,20 @@ def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig,
             if dx * dx + dy * dy <= reach2:
                 local.append((dx * dx + dy * dy, j, dx, dy))
         local.sort()
-        move_cands.extend((i, j, dx, dy) for _d2, j, dx, dy in local[:40])
-    for i, j, dx, dy in _vote_moves(move_cands, tol, cfg, list(proven or [])):
+        move_cands.extend((i, j, dx, dy) for _d2, j, dx, dy in local[:per_item])
+
+    def text_partner(i: int, dx: float, dy: float, taken: set) -> Optional[Tuple[int, float, float]]:
+        a = old[i]
+        t = (a.org[0] + dx, a.org[1] + dy)
+        for j in by_key.get(a.key, ()):
+            b = new[j]
+            if j in taken or used_n[j] or not _rot_close(a.rot, b.rot):
+                continue
+            if _d2(b.org, t) <= (2.0 * tol) ** 2:
+                return j, b.org[0] - a.org[0], b.org[1] - a.org[1]
+        return None
+
+    for i, j, dx, dy in _consensus_moves(move_cands, text_partner, tol, cfg, list(proven or [])):
         used_o[i] = True
         used_n[j] = True
         a, b = old[i], new[j]

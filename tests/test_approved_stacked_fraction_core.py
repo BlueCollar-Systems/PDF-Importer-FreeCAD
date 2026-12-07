@@ -26,8 +26,11 @@ from pdfcadcore import primitive_extractor  # noqa: E402
 # codes are not proven is left byte for byte as MuPDF delivered it, so no
 # September 21 merges round-cap/synthetic spacing/batch improvements.
 # Rotated neighboring dimensions must retain separate integer and fraction runs.
+# December 7 puts primitives a PDF markup (annotation) painted on layer
+# PDF MARKUPS and lists the markup text item ids beside the page; every
+# geometry, colour and text value is unchanged (tests/test_pdf_markups_layer.py).
 REVIEWED_COMBINED_SUCCESSOR_SHA256 = (
-    "e0c1e456b3cb8b67b3159bc663eaaeeec8e10686b2672df15b04ae3e6a8f9e20"
+    "be06053763a82897c5e32dacaf31cfa30f6cfccce607c01775e11b8b0254b77f"
 )
 
 

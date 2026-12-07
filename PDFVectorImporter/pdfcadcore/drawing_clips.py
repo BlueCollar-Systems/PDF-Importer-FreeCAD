@@ -54,6 +54,11 @@ def clip_fill_issues(rows):
     return list(getattr(rows, "clip_fill_issues", ()) or ())
 
 
+def drawing_markups(rows):
+    """The markup measurement carried by get_clip_aware_drawings (None otherwise)."""
+    return getattr(rows, "markups", None)
+
+
 # Curves in a clip path are flattened only when the path has to be cut; one
 # hundredth of a PDF point is 3.5 micrometres at 1:1.
 _FLATTEN_TOLERANCE = 0.01
@@ -1009,7 +1014,11 @@ def summarize_clip_fill_issues(issues):
 
 
 def get_clip_aware_drawings(page):
-    """Fetch extended drawing rows once, including the PDF clipping context."""
+    """Fetch extended drawing rows once, including the PDF clipping context.
+
+    Rows a PDF markup annotation painted carry ``bcs_markup`` (see
+    markup_annotations); what was found is on the result's ``markups``.
+    """
     extended = True
     try:
         rows = page.get_drawings(extended=True)
@@ -1020,6 +1029,12 @@ def get_clip_aware_drawings(page):
             raise
         rows = page.get_drawings()
         extended = False
+    from .markup_annotations import tag_markup_rows
     from .page_paint_bounds import page_visible_drawings
+    # Tag before any row is dropped or copied: the twin comparison needs the
+    # rows exactly as MuPDF returned them, and copies keep the tag.
+    markups = tag_markup_rows(page, rows, extended=extended)
     # page_visible_drawings removes paint rows only; every clip and group row survives it.
-    return resolve_covered_clip_fills(page_visible_drawings(page, rows), rows_from_page=extended)
+    result = resolve_covered_clip_fills(page_visible_drawings(page, rows), rows_from_page=extended)
+    result.markups = markups
+    return result

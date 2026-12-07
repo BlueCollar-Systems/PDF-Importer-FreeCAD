@@ -60,7 +60,8 @@ try:
         for g in markup_groups]
 
     def text_of(o):
-        for name in ("String", "Text", "LabelText"):
+        # Glyph-drawn text keeps its words in PDFSourceText, not in a Draft text property.
+        for name in ("String", "Text", "LabelText", "PDFSourceText"):
             value = getattr(o, name, None)
             if value:
                 return " ".join(value) if isinstance(value, (list, tuple)) else str(value)

@@ -219,6 +219,36 @@ def test_combined_edits_group_into_separate_areas(tmp_path):
     assert result["summary"]["by_kind"] == {"geometry_added": 1, "text_changed": 1}
 
 
+def _logo(color):
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 20), False)
+    pix.set_rect(pix.irect, color)
+    pix.set_rect(pymupdf.IRect(5, 5, 15, 15), (0, 0, 0))
+    return pix
+
+
+def test_pictures_re_encoded_are_unchanged_and_replaced_are_reported(tmp_path):
+    def build(path, how, color):
+        doc = pymupdf.open()
+        page = doc.new_page(width=W, height=H)
+        _draw_sheet(page)
+        rect = pymupdf.Rect(920, 600, 1000, 640)
+        if how == "pixmap":
+            page.insert_image(rect, pixmap=_logo(color))
+        else:
+            page.insert_image(rect, stream=_logo(color).tobytes("png"))
+        doc.save(str(path))
+        doc.close()
+        return str(path)
+
+    old = build(tmp_path / "old.pdf", "pixmap", (200, 30, 30))
+    same = build(tmp_path / "same.pdf", "png", (200, 30, 30))
+    other = build(tmp_path / "other.pdf", "pixmap", (30, 30, 200))
+    assert rc.compare_pdfs(old, same)["pairs"][0]["changes"] == []
+    (change,) = rc.compare_pdfs(old, other)["pairs"][0]["changes"]
+    assert change["kind"] == "image_changed"
+    assert change["bbox"] == [920.0, 600.0, 1000.0, 640.0]
+
+
 def _load_cli():
     spec = importlib.util.spec_from_file_location(
         "pdf_revision_compare_cli", MOD_ROOT / "tools" / "pdf_revision_compare.py")
@@ -260,6 +290,26 @@ def test_cli_writes_json_and_clouded_review_pdf(tmp_path, capsys):
         cloud = pymupdf.Rect(red[0]["rect"])
         change = data["pairs"][0]["changes"][0]["bbox"]
         assert cloud.contains(pymupdf.Rect(change))
+    finally:
+        review.close()
+
+
+def test_review_shows_removed_line_as_dashed_ghost(tmp_path):
+    old = _pdf(tmp_path / "old.pdf", [{}])
+    new = _pdf(tmp_path / "new.pdf", [{"drop_line": True}])
+    result = rc.compare_pdfs(str(old), str(new))
+    (change,) = result["pairs"][0]["changes"]
+    assert change["old_points"] == [[150.0, 560.0], [450.0, 560.0]]
+    out = tmp_path / "review.pdf"
+    listing = rc.write_review_pdf(str(new), result, str(out))
+    review = pymupdf.open(str(out))
+    try:
+        ghosts = [d for d in review[listing].get_drawings()
+                  if d.get("color") and d["color"][2] > 0.8 and d.get("dashes") not in (None, "[] 0")]
+        assert ghosts
+        ghost = pymupdf.Rect(ghosts[0]["rect"])
+        assert (ghost.x0, ghost.x1) == pytest.approx((150.0, 450.0), abs=0.5)
+        assert ghost.y0 == pytest.approx(560.0, abs=0.5)
     finally:
         review.close()
 

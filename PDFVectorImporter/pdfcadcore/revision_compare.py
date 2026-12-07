@@ -1083,6 +1083,14 @@ def _describe_geo(it: _Geo) -> str:
     return f"closed shape {w:.1f} x {h:.1f} pt"
 
 
+def _pts_json(pts: Sequence[Point], limit: int = 400) -> List[List[float]]:
+    """Removed ink, on the new sheet, so a host can draw it as a ghost."""
+    if len(pts) > limit:
+        step = (len(pts) - 1) / float(limit - 1)
+        pts = [pts[int(round(k * step))] for k in range(limit)]
+    return [[_r(x), _r(y)] for x, y in pts]
+
+
 def _move_words(dx: float, dy: float) -> str:
     dist = math.hypot(dx, dy)
     parts = []
@@ -1185,11 +1193,12 @@ def _diff_geometry(old: List[_Geo], new: List[_Geo], cfg: CompareConfig) -> List
             changes.append({
                 "kind": "geometry_changed", "item": a.kind, "old": _describe_geo(a), "new": None,
                 "detail": f"only {cov * 100:.0f}% of it is still drawn (shortened, split or reshaped)",
-                "bbox": _rb(a.box), "old_bbox": _rb(a.box),
+                "bbox": _rb(a.box), "old_bbox": _rb(a.box), "old_points": _pts_json(a.pts),
             })
         else:
             changes.append({"kind": "geometry_removed", "item": a.kind, "old": _describe_geo(a),
-                            "new": None, "bbox": _rb(a.box), "old_bbox": _rb(a.box)})
+                            "new": None, "bbox": _rb(a.box), "old_bbox": _rb(a.box),
+                            "old_points": _pts_json(a.pts)})
     for j in add:
         if j in moved_new:
             continue
@@ -1335,7 +1344,19 @@ def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig) -> Li
 # Raster pictures
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _images(page, digests: Dict[int, str]) -> List[Tuple[BBox, str]]:
+class _Img:
+    __slots__ = ("box", "digest", "w", "h", "xref", "doc")
+
+    def __init__(self, box, digest, w, h, xref, doc):
+        self.box = box
+        self.digest = digest
+        self.w = w
+        self.h = h
+        self.xref = xref
+        self.doc = doc
+
+
+def _images(page, digests: Dict[int, str]) -> List[_Img]:
     try:
         infos = page.get_image_info(xrefs=True)
     except (RuntimeError, TypeError, ValueError, AttributeError):
@@ -1353,49 +1374,80 @@ def _images(page, digests: Dict[int, str]) -> List[Tuple[BBox, str]]:
                 except (RuntimeError, TypeError, ValueError):
                     digests[xref] = ""
             digest = digests[xref]
+        w, h = int(info.get("width", 0) or 0), int(info.get("height", 0) or 0)
         if not digest:
-            digest = "inline:{}x{}:{}".format(info.get("width"), info.get("height"),
-                                              info.get("cs-name", ""))
-        out.append((_display_box(m, info.get("bbox", (0, 0, 0, 0))), digest))
+            digest = "inline:{}x{}:{}".format(w, h, info.get("cs-name", ""))
+        out.append(_Img(_display_box(m, info.get("bbox", (0, 0, 0, 0))), digest, w, h, xref, doc))
     return out
 
 
-def _diff_images(old: List[Tuple[BBox, str]], new: List[Tuple[BBox, str]], xf: _Xf,
-                 cfg: CompareConfig) -> List[Dict[str, Any]]:
+#: Decode at most this many pixels to tell a re-encoded picture from a new one.
+_MAX_DECODE_PIXELS = 4_000_000
+
+
+def _pixel_digest(img: _Img, cache: Dict[Tuple[int, int], str]) -> str:
+    key = (id(img.doc), img.xref)
+    if key in cache:
+        return cache[key]
+    digest = ""
+    if img.xref > 0 and img.doc is not None and 0 < img.w * img.h <= _MAX_DECODE_PIXELS:
+        try:
+            import pymupdf as _fz  # type: ignore
+
+            pix = _fz.Pixmap(img.doc, img.xref)
+            digest = hashlib.sha1(pix.samples).hexdigest() + f":{pix.n}"
+            del pix
+        except Exception:  # noqa: BLE001 - undecodable picture: treat as different
+            digest = ""
+    cache[key] = digest
+    return digest
+
+
+def _diff_images(old: List[_Img], new: List[_Img], xf: _Xf, cfg: CompareConfig) -> List[Dict[str, Any]]:
     tol = max(2.0, 2.0 * cfg.tol_pt)
-    old_t = [(xf.box(b), d) for b, d in old]
+
+    def same_place(a: BBox, b: BBox) -> bool:
+        return all(abs(a[k] - b[k]) <= tol for k in range(4))
+
+    old_t = [(xf.box(im.box), im) for im in old]
     used_n = [False] * len(new)
     left = []
-    for ob, od in old_t:
+    for ob, oim in old_t:
         hit = None
-        for j, (nb, nd) in enumerate(new):
-            if not used_n[j] and nd == od and all(abs(ob[k] - nb[k]) <= tol for k in range(4)):
+        for j, nim in enumerate(new):
+            if not used_n[j] and nim.digest == oim.digest and same_place(ob, nim.box):
                 hit = j
                 break
         if hit is None:
-            left.append((ob, od))
+            left.append((ob, oim))
         else:
             used_n[hit] = True
     changes = []
-    for ob, _od in left:
+    cache: Dict[Tuple[int, int], str] = {}
+    for ob, oim in left:
         hit = None
-        for j, (nb, _nd) in enumerate(new):
-            if not used_n[j] and all(abs(ob[k] - nb[k]) <= tol for k in range(4)):
+        for j, nim in enumerate(new):
+            if not used_n[j] and same_place(ob, nim.box):
                 hit = j
                 break
         if hit is not None:
             used_n[hit] = True
+            nim = new[hit]
+            if (oim.w, oim.h) == (nim.w, nim.h):
+                po = _pixel_digest(oim, cache)
+                if po and po == _pixel_digest(nim, cache):
+                    continue  # same pixels, only re-encoded
             changes.append({"kind": "image_changed", "item": "image", "old": "picture",
                             "new": "different picture in the same place",
                             "detail": "picture content is not compared inside; the whole picture differs",
-                            "bbox": _rb(new[hit][0]), "old_bbox": _rb(ob), "new_bbox": _rb(new[hit][0])})
+                            "bbox": _rb(nim.box), "old_bbox": _rb(ob), "new_bbox": _rb(nim.box)})
         else:
             changes.append({"kind": "image_removed", "item": "image", "old": "picture", "new": None,
                             "bbox": _rb(ob), "old_bbox": _rb(ob)})
-    for j, (nb, _nd) in enumerate(new):
+    for j, nim in enumerate(new):
         if not used_n[j]:
             changes.append({"kind": "image_added", "item": "image", "old": None, "new": "picture",
-                            "bbox": _rb(nb), "new_bbox": _rb(nb)})
+                            "bbox": _rb(nim.box), "new_bbox": _rb(nim.box)})
     return changes
 
 
@@ -1689,6 +1741,7 @@ def compare_pdfs(old_path: str, new_path: str, cfg: Optional[CompareConfig] = No
 # ─────────────────────────────────────────────────────────────────────────────
 
 _RED = (0.86, 0.0, 0.0)
+_GHOST = (0.0, 0.35, 0.9)
 
 
 def _latin1(text: str) -> str:
@@ -1739,7 +1792,8 @@ def _listing_lines(result: Dict[str, Any], max_lines_per_area: int = 40) -> List
         ("body", f"New: {result['new'].get('name', '')}  ({result['new']['pages']} pages)"),
         ("body", f"{s['sheet_pairs']} sheets compared, {s['sheets_changed']} with changes, "
                  f"{s['change_areas']} change areas, {s['changes']} changes"),
-        ("note", f"Clouds R1, R2 ... on the sheets after this list mark each change area. "
+        ("note", f"Clouds R1, R2 ... on the sheets after this list mark each change area; dashed blue "
+                 "line work is what the old revision had there. "
                  f"Tolerance {result['settings']['tol_pt']} pt. Content is compared, not pictures: "
                  "check the clouded areas against the drawing before cutting steel."),
     ]
@@ -1808,12 +1862,19 @@ def write_review_pdf(new_path: str, result: Dict[str, Any], out_path: str,
                 continue
             page = doc[e["new_page"] - 1]
             pw, ph = float(page.rect.width), float(page.rect.height)
+            der = page.derotation_matrix
+            ghosts = [c["old_points"] for c in e.get("changes", [])
+                      if c.get("old_points") and len(c["old_points"]) >= 2]
             shape = page.new_shape()
+            if ghosts:
+                # Removed line work, dashed blue, so the cloud is not empty.
+                for pts in ghosts:
+                    shape.draw_polyline([_fz.Point(x, y) * der for x, y in pts])
+                shape.finish(color=_GHOST, width=0.7, dashes="[3 2] 0", closePath=False, oc=ocg)
             for area in e["areas"]:
                 _cloud(shape, page, _inside(area["bbox"], pw, ph))
             shape.finish(color=_RED, width=1.4, closePath=False, oc=ocg)
             shape.commit(overlay=True)
-            der = page.derotation_matrix
             for area in e["areas"]:
                 x0, y0 = _inside(area["bbox"], pw, ph)[:2]
                 anchor = (max(2.0, x0 - 2.0), max(11.0, y0 - 11.0))

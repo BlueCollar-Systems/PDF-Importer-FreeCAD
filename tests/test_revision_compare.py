@@ -229,6 +229,32 @@ def test_view_moved_on_fixed_paper_is_reported_as_moves(tmp_path):
     assert texts == ["2'-6\"", "EX101", "W8x31"]
 
 
+def test_same_text_nudged_is_unchanged_or_moved_never_changed(tmp_path):
+    # Plotters nudge text by part of a character (kerning, stacked fractions,
+    # runs split another way). Same characters must never be called a changed
+    # value: a nudge under half a text height is no change, more is a move.
+    def build(path, x_tag, x_frac, frac):
+        doc = pymupdf.open()
+        page = doc.new_page(width=W, height=H)
+        _draw_sheet(page)
+        page.insert_text((x_tag, 620), "EX102", fontsize=9, fontname="helv")
+        page.insert_text((x_frac, 640), frac, fontsize=9, fontname="helv")
+        doc.save(str(path))
+        doc.close()
+        return path
+
+    old = build(tmp_path / "old.pdf", 600.0, 600.0, "10 1/2")
+    new = build(tmp_path / "new.pdf", 601.5, 601.0, "101/2")
+    (pair,) = rc.compare_pdfs(str(old), str(new))["pairs"]
+    assert pair["changes"] == [], pair["changes"]
+
+    new = build(tmp_path / "new2.pdf", 610.0, 600.0, "10 1/2")
+    (pair,) = rc.compare_pdfs(str(old), str(new))["pairs"]
+    assert _kinds(pair) == ["text_moved"], pair["changes"]
+    assert pair["changes"][0]["old"] == "EX102"
+    assert pair["changes"][0]["move"] == [10.0, 0.0]
+
+
 def test_combined_edits_group_into_separate_areas(tmp_path):
     result = _compare(tmp_path, [{}], [{"member": "W8x35", "add_line": True}])
     (pair,) = result["pairs"]

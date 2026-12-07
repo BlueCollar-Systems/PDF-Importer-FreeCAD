@@ -1399,6 +1399,29 @@ def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig,
     resplit(old, used_o, new, used_n)
     resplit(new, used_n, old, used_o)
 
+    # 2b. Same characters at almost the same spot. Stacked fractions, kerning
+    # and spacing jitter shift the origin by part of a character with no edit,
+    # so overlapping copies within half a text height are unchanged.
+    by_ns: Dict[str, List[int]] = defaultdict(list)
+    for j, ph in enumerate(new):
+        by_ns[ph.nospace].append(j)
+    for i, a in enumerate(old):
+        if used_o[i]:
+            continue
+        lim = max(2.0 * tol, 0.5 * a.size)
+        best, best_d = None, lim * lim
+        ca = _center(a.box)
+        for j in by_ns.get(a.nospace, ()):
+            b = new[j]
+            if used_n[j] or not _rot_close(a.rot, b.rot) or not _boxes_touch(a.box, b.box, 0.0):
+                continue
+            d = _d2(ca, _center(b.box))
+            if d <= best_d:
+                best, best_d = j, d
+        if best is not None:
+            used_o[i] = True
+            used_n[best] = True
+
     changes: List[Dict[str, Any]] = []
 
     # 3. Different text in the same place: a changed value.
@@ -1414,6 +1437,8 @@ def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig,
             b = new[j]
             if used_n[j] or not _rot_close(a.rot, b.rot):
                 continue
+            if a.nospace == b.nospace:
+                continue  # same characters: a move, never a changed value
             if not (0.7 <= b.size / max(a.size, 1e-6) <= 1.43):
                 continue
             if abs(a.v - b.v) > max(2.0 * tol, 0.35 * max(a.size, b.size)):
@@ -1440,7 +1465,7 @@ def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig,
         if used_o[i]:
             continue
         local = []
-        for j in by_key.get(a.key, ()):
+        for j in by_ns.get(a.nospace, ()):
             b = new[j]
             if used_n[j] or not _rot_close(a.rot, b.rot):
                 continue
@@ -1453,7 +1478,7 @@ def _diff_text(old: List[_Phrase], new: List[_Phrase], cfg: CompareConfig,
     def text_partner(i: int, dx: float, dy: float, taken: set) -> Optional[Tuple[int, float, float]]:
         a = old[i]
         t = (a.org[0] + dx, a.org[1] + dy)
-        for j in by_key.get(a.key, ()):
+        for j in by_ns.get(a.nospace, ()):
             b = new[j]
             if j in taken or used_n[j] or not _rot_close(a.rot, b.rot):
                 continue

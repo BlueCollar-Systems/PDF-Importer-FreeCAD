@@ -28,6 +28,7 @@
   "recognition.py": "f0bb9961d71056d3dc60d8318405a3068b73a421f1996c5148be5579bc7fde27",
   "regions.py": "7d34300ece54e9a3bf50ae54a76e34addc6b41299c6777929f8ccac4b3958f64",
   "resolved_scale.py": "71593ec68725636a6725ba9c788e73730a26a673c7a95f17169aae889746488e",
+  "revision_compare.py": "d4e750b8c6ce490f9e4c268295d3821133877ad889331d5e84c675d676dfb176",
   "section_outlines.py": "688e02dc9c7c5ff748caff7bef6703317bd8634c3af814ed20228c803116f17e",
   "semantic_members.py": "32d5f1d5f4f1946eea4dce0924e3cdfe53c95244d5a0792ab8217c84c36148c9",
   "source_provenance.py": "0cf52cf979b24d64360dbbee5aa65e3ddd0a01c2a48a2a01d50be366c74d4ca6",

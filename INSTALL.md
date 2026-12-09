@@ -15,7 +15,7 @@ Professional import — maximum fidelity; Auto picks vector, raster, or hybrid p
 - **Raster** = one picture patch per text item, not editable.
 - Scale is detected from title blocks when possible. If `import_report.json` shows a **scale note** in `human_summary` or `extra.scale_crosscheck`, verify one known dimension before takeoff.
 
-**Offline install:** The Windows installer EXE works without internet after download when FreeCAD embeds CPython 3.10 or 3.11. It bundles PyMuPDF and fontTools for both ABIs. Other Python versions need compatible system/user packages.
+**Offline install:** The Windows installer EXE works without internet after download when FreeCAD embeds CPython 3.10, 3.11, or 3.13. It bundles PyMuPDF once and fontTools for each of those ABIs. Other Python versions need compatible system/user packages.
 
 ## Upgrading / skipping versions
 
@@ -25,6 +25,7 @@ FreeCAD 1.1 uses a versioned user profile. Use the Mod folder for your FreeCAD v
 
 | FreeCAD | Mod folder (Windows) |
 |---------|----------------------|
+| **26.x** | `%APPDATA%\FreeCAD\v26-3\Mod\PDFVectorImporter` (the installer picks the highest `vMAJOR-MINOR` profile) |
 | **1.1.x** | `%APPDATA%\FreeCAD\v1-1\Mod\PDFVectorImporter` |
 | 0.21 / older | `%APPDATA%\FreeCAD\Mod\PDFVectorImporter` |
 
@@ -108,15 +109,15 @@ private ABI-selected runtime under:
 
 `…\Mod\PDFVectorImporter\src\lib\common` (PyMuPDF 1.28.2)
 
-`…\Mod\PDFVectorImporter\src\lib\cp310` or `cp311` (fontTools 4.63.0)
+`…\Mod\PDFVectorImporter\src\lib\cp310`, `cp311`, or `cp313` (fontTools 4.63.0)
 
 That means release users do not need system Python, pip, or any operating
-system Python packages on CPython 3.10/3.11. For a source/dev install without
+system Python packages on CPython 3.10, 3.11, or 3.13. For a source/dev install without
 that runtime, switching to the **PDF Vector Importer** workbench offers to
 install compatible packages into FreeCAD's user site (the **PDF Vector Importer > Tools > Install / Update PDF Dependencies**
 menu item does the same). Release builds
 intentionally reject `--no-vendor-deps`: ignored local `src/lib` bytes are not
-commit-bound, so the release builder regenerates them from three hashed locks.
+commit-bound, so the release builder regenerates them from the hashed release locks.
 
 Manual fallback install:
 

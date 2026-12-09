@@ -12,8 +12,8 @@ Excluded:
   - this script itself
 
 Usage:
-  python build_release.py --python310 <python310.exe> --python311 <python311.exe>
-  python build_release.py --out /path/to/output_dir --python310 ... --python311 ...
+  python build_release.py --python310 <python310.exe> --python311 <python311.exe> --python313 <python313.exe>
+  python build_release.py --out /path/to/output_dir --python310 ... --python311 ... --python313 ...
 
 Output:
   FreeCAD-PDF-Importer_v<VERSION>.zip  (next to this script, or --out dir)
@@ -164,11 +164,13 @@ COMMON_RUNTIME_DEPENDENCY_LOCK = REPO_ROOT / "requirements-release-common.lock"
 RUNTIME_DEPENDENCY_LOCKS = {
     "cp310": REPO_ROOT / "requirements-release-cp310.lock",
     "cp311": REPO_ROOT / "requirements-release-cp311.lock",
+    "cp313": REPO_ROOT / "requirements-release-cp313.lock",
 }
 EXPECTED_RUNTIME_WHEELS = {
     "common": "pymupdf-1.28.2-cp310-abi3-win_amd64.whl",
     "cp310": "fonttools-4.63.0-cp310-cp310-win_amd64.whl",
     "cp311": "fonttools-4.63.0-cp311-cp311-win_amd64.whl",
+    "cp313": "fonttools-4.63.0-cp313-cp313-win_amd64.whl",
 }
 VENDORED_LIB_DIR = ADDON_DIR / "src" / "lib"
 DETERMINISTIC_ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
@@ -177,6 +179,7 @@ RELEASE_BUILD_INPUTS = (
     Path("requirements-release-common.lock"),
     Path("requirements-release-cp310.lock"),
     Path("requirements-release-cp311.lock"),
+    Path("requirements-release-cp313.lock"),
 )
 
 
@@ -933,12 +936,16 @@ def _python_version(python_exe: Path) -> tuple[int, int]:
 
 
 def _resolve_runtime_pythons(
-    *, python310: Path | None, python311: Path | None
+    *,
+    python310: Path | None,
+    python311: Path | None,
+    python313: Path | None,
 ) -> dict[str, Path]:
     """Validate the exact interpreters used to build each shipped ABI tree."""
     requested = {
         "cp310": (Path(python310) if python310 is not None else None, (3, 10)),
         "cp311": (Path(python311) if python311 is not None else None, (3, 11)),
+        "cp313": (Path(python313) if python313 is not None else None, (3, 13)),
     }
     for runtime_tag, (python_exe, expected_version) in requested.items():
         if python_exe is None or not python_exe.is_file():
@@ -1125,16 +1132,20 @@ def _require_installed_wheel_tag(
         )
 
 
-def _discover_runtime_pythons() -> tuple[Path | None, Path | None]:
+def _discover_runtime_pythons() -> tuple[Path | None, Path | None, Path | None]:
     discovered: dict[tuple[int, int], Path] = {}
     for candidate in _candidate_freecad_pythons():
         try:
             version = _python_version(candidate)
         except (OSError, subprocess.SubprocessError, TypeError, ValueError):
             continue
-        if version in {(3, 10), (3, 11)} and version not in discovered:
+        if version in {(3, 10), (3, 11), (3, 13)} and version not in discovered:
             discovered[version] = candidate
-    return discovered.get((3, 10)), discovered.get((3, 11))
+    return (
+        discovered.get((3, 10)),
+        discovered.get((3, 11)),
+        discovered.get((3, 13)),
+    )
 
 
 def _write_runtime_manifest(runtime_dir: Path) -> None:
@@ -1147,16 +1158,12 @@ def _write_runtime_manifest(runtime_dir: Path) -> None:
             "wheel_tag": "cp310-abi3-win_amd64",
         },
         "runtimes": {
-            "cp310": {
-                "path": "cp310",
-                "wheel": EXPECTED_RUNTIME_WHEELS["cp310"],
-                "wheel_tag": "cp310-cp310-win_amd64",
-            },
-            "cp311": {
-                "path": "cp311",
-                "wheel": EXPECTED_RUNTIME_WHEELS["cp311"],
-                "wheel_tag": "cp311-cp311-win_amd64",
-            },
+            runtime_tag: {
+                "path": runtime_tag,
+                "wheel": EXPECTED_RUNTIME_WHEELS[runtime_tag],
+                "wheel_tag": f"{runtime_tag}-{runtime_tag}-win_amd64",
+            }
+            for runtime_tag in ("cp310", "cp311", "cp313")
         },
     }
     (runtime_dir / "runtime-manifest.json").write_text(
@@ -1171,6 +1178,7 @@ def ensure_runtime_dependencies(
     runtime_dir: Path | None = None,
     python310: Path | None = None,
     python311: Path | None = None,
+    python313: Path | None = None,
     common_lock: Path | None = None,
     runtime_locks: dict[str, Path] | None = None,
 ) -> dict[str, Path]:
@@ -1183,11 +1191,12 @@ def ensure_runtime_dependencies(
             "without --no-vendor-deps to rebuild them from the release locks."
         )
 
-    if python310 is None and python311 is None:
-        python310, python311 = _discover_runtime_pythons()
+    if python310 is None and python311 is None and python313 is None:
+        python310, python311, python313 = _discover_runtime_pythons()
     runtimes = _resolve_runtime_pythons(
         python310=python310,
         python311=python311,
+        python313=python313,
     )
     common_lock_path = (
         Path(common_lock)
@@ -1199,9 +1208,9 @@ def ensure_runtime_dependencies(
         if runtime_locks is not None
         else RUNTIME_DEPENDENCY_LOCKS
     )
-    if set(runtime_lock_paths) != {"cp310", "cp311"}:
+    if set(runtime_lock_paths) != {"cp310", "cp311", "cp313"}:
         raise RuntimeError(
-            "Release runtime locks must contain exactly cp310 and cp311."
+            "Release runtime locks must contain exactly cp310, cp311, and cp313."
         )
 
     if target_dir.exists():
@@ -1251,6 +1260,7 @@ def build(
     vendor_deps: bool = True,
     python310: Path | None = None,
     python311: Path | None = None,
+    python313: Path | None = None,
 ) -> Path:
     version = _read_version()
     zip_name = f"FreeCAD-PDF-Importer_v{version}.zip"
@@ -1295,6 +1305,7 @@ def build(
             runtime_dir=runtime_dir,
             python310=python310,
             python311=python311,
+            python313=python313,
             common_lock=immutable_common_lock,
             runtime_locks=immutable_locks,
         )
@@ -1376,6 +1387,11 @@ def main() -> None:
         type=Path,
         help="Exact CPython 3.11 executable used for the cp311 payload.",
     )
+    parser.add_argument(
+        "--python313",
+        type=Path,
+        help="Exact CPython 3.13 executable used for the cp313 payload.",
+    )
     args = parser.parse_args()
 
     out_dir = Path(args.out).resolve()
@@ -1384,6 +1400,7 @@ def main() -> None:
         vendor_deps=not args.no_vendor_deps,
         python310=args.python310,
         python311=args.python311,
+        python313=args.python313,
     )
     print(f"\nRelease ready: {zip_path}")
 

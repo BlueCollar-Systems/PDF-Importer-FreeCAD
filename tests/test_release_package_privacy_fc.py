@@ -289,6 +289,9 @@ def test_release_filter_excludes_environment_bound_dependency_metadata():
         Path("src") / "lib" / "cp311" / "bin" / "ttx.exe"
     )
     assert build_release._should_exclude(
+        Path("src") / "lib" / "cp313" / "bin" / "ttx.exe"
+    )
+    assert build_release._should_exclude(
         Path("src") / "lib" / "pymupdf-1.28.0.dist-info" / "RECORD"
     )
 

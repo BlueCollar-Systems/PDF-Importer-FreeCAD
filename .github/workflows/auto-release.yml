@@ -118,6 +118,16 @@ jobs:
         if: steps.preflight.outputs.release == 'true'
         run: echo "PYTHON310=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
 
+      - name: Set up Python 3.13 runtime builder
+        if: steps.preflight.outputs.release == 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Capture Python 3.13 interpreter
+        if: steps.preflight.outputs.release == 'true'
+        run: echo "PYTHON313=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+
       - name: Set up Python 3.11 release driver
         if: steps.preflight.outputs.release == 'true'
         uses: actions/setup-python@v6
@@ -146,7 +156,7 @@ jobs:
           # test_diagnostics_reports_bundled_pymupdf require the bundled runtime,
           # and src/lib is gitignored/empty on a fresh checkout (vendoring otherwise
           # only happens later in build_release.py). Idempotent - build reuses it.
-          python -c "import os,pathlib,build_release; build_release.ensure_runtime_dependencies(python310=pathlib.Path(os.environ['PYTHON310']), python311=pathlib.Path(os.environ['PYTHON311']))"
+          python -c "import os,pathlib,build_release; build_release.ensure_runtime_dependencies(python310=pathlib.Path(os.environ['PYTHON310']), python311=pathlib.Path(os.environ['PYTHON311']), python313=pathlib.Path(os.environ['PYTHON313']))"
           python -m pytest tests/ -q --basetemp "$RUNNER_TEMP/pytest-freecad"
 
       - name: Read committed version
@@ -190,7 +200,7 @@ jobs:
 
       - name: Build release zip
         if: steps.preflight.outputs.release == 'true'
-        run: python build_release.py --python310 "$PYTHON310" --python311 "$PYTHON311"
+        run: python build_release.py --python310 "$PYTHON310" --python311 "$PYTHON311" --python313 "$PYTHON313"
 
       - name: Install pinned Inno Setup toolchain
         if: steps.preflight.outputs.release == 'true'
@@ -242,7 +252,7 @@ jobs:
 
       - name: Smoke release zip dependency payload
         if: steps.preflight.outputs.release == 'true'
-        run: python scripts/smoke_release_zip.py "FreeCAD-PDF-Importer_v*.zip" --python310 "$PYTHON310" --python311 "$PYTHON311"
+        run: python scripts/smoke_release_zip.py "FreeCAD-PDF-Importer_v*.zip" --python310 "$PYTHON310" --python311 "$PYTHON311" --python313 "$PYTHON313"
 
       - name: Upload validated production assets for inspection
         if: steps.preflight.outputs.release == 'true'

@@ -63,12 +63,17 @@ def test_release_builder_verifies_and_vendors_both_runtime_dependencies():
     cp311_lock = (REPO_ROOT / "requirements-release-cp311.lock").read_text(
         encoding="utf-8"
     )
+    cp313_lock = (REPO_ROOT / "requirements-release-cp313.lock").read_text(
+        encoding="utf-8"
+    )
     assert "PyMuPDF==1.28.2" in common_lock
     assert "sha256:ebd244918798502d7b4504c90410d1711a4d7675a32584ca30f1bab419ecbffe" in common_lock
     assert "fonttools==4.63.0" in cp310_lock
     assert "sha256:0c18358a155d75034911c5ee397a5b44cd19dd325dbb8b35fb60bf421d6a72ac" in cp310_lock
     assert "fonttools==4.63.0" in cp311_lock
     assert "sha256:063e08bd17bd5a90127a14123de0d6a952dbc847695fd98b63c043d58057f90c" in cp311_lock
+    assert "fonttools==4.63.0" in cp313_lock
+    assert "sha256:ba04cb5891d4c0c21b6da95eda8d7b090021508a294fff33464fc7d241e0856b" in cp313_lock
     assert not (REPO_ROOT / "requirements-release.lock").exists()
     source = (REPO_ROOT / "build_release.py").read_text(encoding="utf-8")
     assert "import fontTools" in source
@@ -77,6 +82,7 @@ def test_release_builder_verifies_and_vendors_both_runtime_dependencies():
     assert "RUNTIME_DEPENDENCY_LOCKS" in source
     assert "cp310-cp310-win_amd64" in source
     assert "cp311-cp311-win_amd64" in source
+    assert "cp313-cp313-win_amd64" in source
 
 
 def test_both_interactive_setup_paths_install_and_verify_fonttools():

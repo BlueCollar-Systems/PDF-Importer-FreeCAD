@@ -363,27 +363,32 @@ def test_default_vendoring_replaces_stale_ignored_runtime(
     common_lock = tmp_path / "requirements-release-common.lock"
     cp310_lock = tmp_path / "requirements-release-cp310.lock"
     cp311_lock = tmp_path / "requirements-release-cp311.lock"
-    for lock in (common_lock, cp310_lock, cp311_lock):
+    cp313_lock = tmp_path / "requirements-release-cp313.lock"
+    for lock in (common_lock, cp310_lock, cp311_lock, cp313_lock):
         lock.write_text("locked wheel hashes\n", encoding="utf-8")
     py310 = tmp_path / "python310.exe"
     py311 = tmp_path / "python311.exe"
+    py313 = tmp_path / "python313.exe"
     py310.touch()
     py311.touch()
+    py313.touch()
 
     monkeypatch.setattr(build_release, "VENDORED_LIB_DIR", vendored)
     monkeypatch.setattr(
         build_release, "COMMON_RUNTIME_DEPENDENCY_LOCK", common_lock
     )
     monkeypatch.setattr(
-        build_release, "RUNTIME_DEPENDENCY_LOCKS", {
+        build_release,         "RUNTIME_DEPENDENCY_LOCKS", {
             "cp310": cp310_lock,
             "cp311": cp311_lock,
+            "cp313": cp313_lock,
         }
     )
     monkeypatch.setattr(
         build_release, "_resolve_runtime_pythons", lambda **_kwargs: {
             "cp310": py310,
             "cp311": py311,
+            "cp313": py313,
         }
     )
     monkeypatch.setattr(
@@ -395,7 +400,10 @@ def test_default_vendoring_replaces_stale_ignored_runtime(
 
     def simulate_locked_install(command, **_kwargs):
         assert "--require-hashes" in command
-        assert any(str(lock) in command for lock in (common_lock, cp310_lock, cp311_lock))
+        assert any(
+            str(lock) in command
+            for lock in (common_lock, cp310_lock, cp311_lock, cp313_lock)
+        )
         target = Path(command[command.index("--target") + 1])
         target.mkdir(parents=True, exist_ok=True)
         (target / "installed-from-lock.txt").write_text(
@@ -405,12 +413,15 @@ def test_default_vendoring_replaces_stale_ignored_runtime(
 
     monkeypatch.setattr(build_release.subprocess, "run", simulate_locked_install)
 
-    build_release.ensure_runtime_dependencies(python310=py310, python311=py311)
+    build_release.ensure_runtime_dependencies(
+        python310=py310, python311=py311, python313=py313
+    )
 
     assert not stale_marker.exists()
     assert (vendored / "common" / "installed-from-lock.txt").is_file()
     assert (vendored / "cp310" / "installed-from-lock.txt").is_file()
     assert (vendored / "cp311" / "installed-from-lock.txt").is_file()
+    assert (vendored / "cp313" / "installed-from-lock.txt").is_file()
 
 
 def test_no_vendor_mode_rejects_unattested_ignored_runtime(

@@ -43,6 +43,23 @@ except ModuleNotFoundError as exc:
         raise
     from runtime_paths import activate_bundled_runtime_if_available
 
+try:
+    from PDFReadableSourceText import (
+        decode_readable_property_text,
+        encode_readable_property_text,
+    )
+except ImportError as exc:
+    if exc.name not in {
+        "PDFReadableSourceText",
+        "PDFVectorImporter.PDFReadableSourceText",
+        "PDFVectorImporter.src.PDFReadableSourceText",
+    }:
+        raise
+    from .PDFReadableSourceText import (  # type: ignore
+        decode_readable_property_text,
+        encode_readable_property_text,
+    )
+
 activate_bundled_runtime_if_available(_mod_root)
 from pdfcadcore.fitz_loader import import_fitz as _import_fitz
 from pdfcadcore.primitive_extractor import _composite_alpha, _span_alpha
@@ -7051,6 +7068,11 @@ def _persist_text3d_source_metadata(
 
     The values are provenance only: changing them would not reshape the solid
     letters, so each one is shown read-only in the property editor.
+
+    ``PDFSourceText`` stays the original characters when FreeCAD can store
+    them. Control characters and other code points that FreeCAD 26 replaces
+    with ``_`` on save are written as a reversible escape. The fingerprint is
+    always the hash of the original text.
     """
     if not isinstance(source_text, str) or not source_text or "\x00" in source_text:
         raise ValueError("3D Text source metadata is invalid")
@@ -7068,8 +7090,9 @@ def _persist_text3d_source_metadata(
     source_digest = hashlib.sha256(
         source_text.encode("utf-8", errors="surrogatepass")
     ).hexdigest()
+    readable_source_text = encode_readable_property_text(source_text)
     values = (
-        ("App::PropertyString", "PDFSourceText", source_text),
+        ("App::PropertyString", "PDFSourceText", readable_source_text),
         ("App::PropertyString", "PDFSourceTextSHA256", source_digest),
         ("App::PropertyString", "PDFFontFile", font_path),
         ("App::PropertyString", "PDFFontFileSHA256", font_digest),
@@ -9958,7 +9981,10 @@ def _deliver_text_item_3d(
             solid_count = actual_solid_count
         live_object = doc.getObject(compound_id) if compound_id else None
         metadata_verified = bool(
-            getattr(compound_entity, "PDFSourceText", None) == source_text
+            decode_readable_property_text(
+                str(getattr(compound_entity, "PDFSourceText", None) or "")
+            )
+            == source_text
             and getattr(compound_entity, "PDFSourceTextSHA256", None)
             == hashlib.sha256(
                 source_text.encode("utf-8", errors="surrogatepass")

@@ -12,11 +12,16 @@ from typing import MutableSequence, Optional, Tuple
 
 
 RUNTIME_MANIFEST_SCHEMA = "bcs.freecad.runtime-matrix/1.0"
-SUPPORTED_RUNTIME_TAGS = {(3, 10): "cp310", (3, 11): "cp311"}
+SUPPORTED_RUNTIME_TAGS = {
+    (3, 10): "cp310",
+    (3, 11): "cp311",
+    (3, 13): "cp313",
+}
 EXPECTED_RUNTIME_WHEELS = {
     "common": "pymupdf-1.28.2-cp310-abi3-win_amd64.whl",
     "cp310": "fonttools-4.63.0-cp310-cp310-win_amd64.whl",
     "cp311": "fonttools-4.63.0-cp311-cp311-win_amd64.whl",
+    "cp313": "fonttools-4.63.0-cp313-cp313-win_amd64.whl",
 }
 
 
@@ -123,8 +128,15 @@ def resolve_bundled_runtime(
         or host_platform != "win32"
         or host_machine not in {"amd64", "x86_64"}
     ):
+        versions = [
+            "%d.%d" % pair for pair in sorted(SUPPORTED_RUNTIME_TAGS)
+        ]
+        if len(versions) == 1:
+            listed = versions[0]
+        else:
+            listed = ", ".join(versions[:-1]) + ", or " + versions[-1]
         raise BundledRuntimeUnavailable(
-            "bundled Windows runtime requires CPython 3.10 or 3.11 on AMD64"
+            "bundled Windows runtime requires CPython %s on AMD64" % listed
         )
 
     root = Path(addon_root)
@@ -194,8 +206,7 @@ def activate_runtime_paths(
         for path in (
             lib_root,
             lib_root / "common",
-            lib_root / "cp310",
-            lib_root / "cp311",
+            *(lib_root / tag for tag in SUPPORTED_RUNTIME_TAGS.values()),
         )
     }
     target[:] = [

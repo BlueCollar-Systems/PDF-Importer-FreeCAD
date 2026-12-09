@@ -36,7 +36,7 @@ def test_release_omits_environment_bound_launchers_and_is_reproducible(
 
     def provide_locked_runtime(*, runtime_dir, **_kwargs):
         (runtime_dir / "bin").mkdir(parents=True)
-        for runtime_tag in ("common", "cp310", "cp311"):
+        for runtime_tag in ("common", "cp310", "cp311", "cp313"):
             launcher_dir = runtime_dir / runtime_tag / "bin"
             launcher_dir.mkdir(parents=True)
             (launcher_dir / f"{runtime_tag}-tool.exe").write_bytes(
@@ -77,7 +77,7 @@ def test_release_omits_environment_bound_launchers_and_is_reproducible(
         assert all(
             f"PDFVectorImporter/src/lib/{runtime_tag}/example_package/__init__.py"
             in names
-            for runtime_tag in ("common", "cp310", "cp311")
+            for runtime_tag in ("common", "cp310", "cp311", "cp313")
         )
         assert not any("/bin/" in name for name in names)
         assert not any(name.endswith(".dist-info/RECORD") for name in names)

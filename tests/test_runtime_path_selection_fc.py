@@ -11,7 +11,7 @@ import pytest
 
 def _write_runtime_layout(addon_root: Path) -> None:
     lib_root = addon_root / "src" / "lib"
-    for relative in ("common", "cp310", "cp311", "bin"):
+    for relative in ("common", "cp310", "cp311", "cp313", "bin"):
         (lib_root / relative).mkdir(parents=True, exist_ok=True)
     (lib_root / "runtime-manifest.json").write_text(
         json.dumps(
@@ -37,6 +37,12 @@ def _write_runtime_layout(addon_root: Path) -> None:
                         "wheel": "fonttools-4.63.0-cp311-cp311-win_amd64.whl",
                         "wheel_tag": "cp311-cp311-win_amd64",
                     },
+                    "cp313": {
+                        "path": "cp313",
+                        "dependencies": {"fonttools": "4.63.0"},
+                        "wheel": "fonttools-4.63.0-cp313-cp313-win_amd64.whl",
+                        "wheel_tag": "cp313-cp313-win_amd64",
+                    },
                 },
             },
             sort_keys=True,
@@ -47,7 +53,7 @@ def _write_runtime_layout(addon_root: Path) -> None:
 
 @pytest.mark.parametrize(
     ("python_version", "expected_tag"),
-    [((3, 10), "cp310"), ((3, 11), "cp311")],
+    [((3, 10), "cp310"), ((3, 11), "cp311"), ((3, 13), "cp313")],
 )
 def test_resolver_selects_only_the_matching_windows_runtime(
     tmp_path: Path, python_version: tuple[int, int], expected_tag: str
@@ -124,6 +130,7 @@ def test_path_activation_is_idempotent_and_removes_flat_and_sibling_vendor_paths
         str(lib_root),
         str(lib_root / "cp311"),
         str(lib_root / "cp311").upper(),
+        str(lib_root / "cp313"),
         str(lib_root / "common"),
     ]
 
@@ -139,6 +146,7 @@ def test_path_activation_is_idempotent_and_removes_flat_and_sibling_vendor_paths
     assert str(lib_root) not in search_path
     assert str(lib_root / "cp311") not in search_path
     assert str(lib_root / "cp311").upper() not in search_path
+    assert str(lib_root / "cp313") not in search_path
     assert "system-first" in search_path
 
 

@@ -51,7 +51,7 @@ jobs:
           fi
 
   # Source-compat guard for FreeCAD 0.19/0.20 hosts (Python 3.8/3.9).
-  # Syntax-only: release runtimes are shipped only for CPython 3.10/3.11,
+  # Syntax-only: release runtimes are shipped for CPython 3.10, 3.11, and 3.13,
   # so legacy 3.8/3.9 hosts remain outside the offline bundle.
   legacy-syntax:
     name: syntax-check (${{ matrix.python-version }})
@@ -77,7 +77,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11"]
+        python-version: ["3.10", "3.11", "3.13"]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -93,11 +93,14 @@ jobs:
       - name: Verify runtime selection and release matrix contracts
         run: python -m pytest tests/test_runtime_path_selection_fc.py tests/test_release_runtime_matrix_fc.py -q --basetemp "${{ runner.temp }}/pytest-runtime-matrix"
 
+      - name: Import the locked Windows wheels for this interpreter
+        run: python scripts/import_locked_runtime.py
+
   syntax-check:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - name: Checkout
         uses: actions/checkout@v7

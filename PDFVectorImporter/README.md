@@ -204,7 +204,7 @@ This importer is not listed in FreeCAD's Addon Manager yet. To install by hand:
 
 2. Restart FreeCAD.
 3. Switch to the **PDF Vector Importer** workbench from the workbench selector.
-4. Release ZIP/Setup installs include shared PyMuPDF under `src/lib/common` and exact CPython 3.10/3.11 fontTools payloads under `src/lib/cp310` and `src/lib/cp311`. FreeCAD selects only its matching ABI tree. If PyMuPDF or fontTools is missing (for example in a source checkout), switching to the workbench offers to install them for the current user. (You can also run it any time from **PDF Vector Importer > Tools > Install / Update PDF Dependencies**.)
+4. Release ZIP/Setup installs include shared PyMuPDF under `src/lib/common` and exact CPython 3.10/3.11/3.13 fontTools payloads under `src/lib/cp310`, `src/lib/cp311`, and `src/lib/cp313`. FreeCAD selects only its matching ABI tree. If PyMuPDF or fontTools is missing (for example in a source checkout), switching to the workbench offers to install them for the current user. (You can also run it any time from **PDF Vector Importer > Tools > Install / Update PDF Dependencies**.)
 
 ---
 
@@ -212,9 +212,9 @@ This importer is not listed in FreeCAD's Addon Manager yet. To install by hand:
 
 | Dependency | Required | Notes |
 |---|---|---|
-| **FreeCAD** | 1.0+ (Python 3.10+) | Offline bundle supports embedded CPython 3.10 and 3.11; tested by hand on 1.1.4 |
+| **FreeCAD** | 1.0+ (Python 3.10+) | Offline bundle supports embedded CPython 3.10, 3.11, and 3.13; tested by hand on 1.1.4 |
 | **PyMuPDF** | Yes | Version 1.28.2 bundled once in the shared stable-ABI tree |
-| **fontTools** | Yes | Version 4.63.0 bundled separately for cp310 and cp311 to preserve embedded fonts and Unicode mappings |
+| **fontTools** | Yes | Version 4.63.0 bundled separately for cp310, cp311, and cp313 to preserve embedded fonts and Unicode mappings |
 | **pdftocairo** | Optional | Preferred SVG renderer for text-as-geometry; bundled PyMuPDF is used when Poppler is absent |
 
 ---

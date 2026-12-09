@@ -19,3 +19,4 @@ For complete third-party metadata in this package, see:
 - `src/lib/common/pymupdf-*.dist-info/COPYING`
 - `src/lib/cp310/fonttools-*.dist-info/METADATA`
 - `src/lib/cp311/fonttools-*.dist-info/METADATA`
+- `src/lib/cp313/fonttools-*.dist-info/METADATA`

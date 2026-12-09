@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from collections import Counter, deque
 import re
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Any, List, NamedTuple, Optional, Sequence, Tuple
 
 from .primitives import (
     NormalizedText,
@@ -998,8 +998,9 @@ def _extract_text(
         from .markup_annotations import markup_text_spans
 
         markup_spans, markup_out["match"] = markup_text_spans(page, tdict, source_text)
-    # id -> item; holding the item keeps its id from being reused.
-    markup_items = {}
+    # Parallel ownership flag per extracted span so stacked-fraction merging
+    # carries ownership onto merged fractions and never fuses base and markup spans.
+    item_owners: Optional[List[bool]] = [] if markup_out is not None else None
     # A font whose PDF Unicode map is unusable delivers spans as raw glyph
     # codes, not characters. Recover them only where this document proves the
     # mapping; an unproven span stays exactly as MuPDF gave it and is reported.
@@ -1119,23 +1120,31 @@ def _extract_text(
                     font_asset=font_asset,
                     font_failure=font_failure,
                 ))
-                if (block_index, line_index, span_index) in markup_spans:
-                    markup_items[id(items[-1])] = items[-1]
+                if item_owners is not None:
+                    item_owners.append((block_index, line_index, span_index) in markup_spans)
     # Stacked-fraction spans ("7" over "16", or "716" + "/") ARE the
     # dimension value 7/16 on fabrication drawings; extraction owns this
     # semantic merge (RB-16 cross-host golden, stacked-fraction-extract).
     # Representation modes govern HOW a delivered value renders, never WHAT
     # the value is — the render stage must not alter it further.
-    items = _merge_stacked_fractions(items)
+    merged_owners: Optional[List[bool]] = [] if item_owners is not None else None
+    items = _merge_stacked_fractions(
+        items,
+        item_owners=item_owners,
+        merged_owners_out=merged_owners,
+    )
     # Text identity is page-local source order (see the id note above). The
     # merger allocates replacement ids from the global counter, so re-index
     # after merging to keep ids deterministic and dense regardless of global
     # counter state or earlier imported documents.
     for index, item in enumerate(items):
         item.id = index + 1
-    if markup_out is not None:
-        # A merged fraction is a new item; it stays with the page's content.
-        markup_out["item_ids"] = [item.id for item in items if id(item) in markup_items]
+    if markup_out is not None and merged_owners is not None:
+        markup_out["item_ids"] = [
+            item.id
+            for item, is_markup in zip(items, merged_owners)
+            if is_markup
+        ]
     return items
 
 
@@ -1743,25 +1752,41 @@ def _build_fraction_item(
     )
 
 
-def _merge_stacked_fractions(items: List[NormalizedText]) -> List[NormalizedText]:
+def _merge_stacked_fractions(
+    items: List[NormalizedText],
+    *,
+    item_owners: Optional[Sequence[Any]] = None,
+    merged_owners_out: Optional[List[Any]] = None,
+) -> List[NormalizedText]:
     """Merge only fractions with complete, unambiguous source placement truth.
 
     Recognition is performed in the slash's font-relative baseline/normal
-    frame.  A replacement is published only when every semantic character has
-    exactly one observed character layout and every competing candidate is
-    either absent or a proven equivalent overlay.
+    frame, partitioned by ``(page_number, owner)`` so spans with different
+    ownership (for example page content vs a PDF markup annotation) are never
+    merged together or collapsed as equivalent overlays, and a merged fraction
+    carries the shared owner of its source spans. A replacement is published
+    only when every semantic character has exactly one observed character
+    layout and every competing candidate is either absent or a proven
+    equivalent overlay with the same owner.
     """
+    if item_owners is not None and len(item_owners) != len(items):
+        raise ValueError(
+            f"item_owners length ({len(item_owners)}) must match items length ({len(items)})"
+        )
+    owners: List[Any] = list(item_owners) if item_owners is not None else [None] * len(items)
     if len(items) < 2:
+        if merged_owners_out is not None:
+            merged_owners_out[:] = owners
         return items
 
-    by_page: dict[int, list[int]] = {}
+    by_group: dict[tuple[int, Any], list[int]] = {}
     for index, item in enumerate(items):
-        by_page.setdefault(item.page_number, []).append(index)
+        by_group.setdefault((item.page_number, owners[index]), []).append(index)
 
     merged_indices: set[int] = set()
     replacements: dict[int, NormalizedText] = {}
 
-    for indices in by_page.values():
+    for indices in by_group.values():
         slash_indices = [
             index
             for index in indices
@@ -1821,14 +1846,21 @@ def _merge_stacked_fractions(items: List[NormalizedText]) -> List[NormalizedText
             merged_indices.update(consumed)
 
     if not merged_indices:
+        if merged_owners_out is not None:
+            merged_owners_out[:] = owners
         return items
 
     result: List[NormalizedText] = []
+    result_owners: List[Any] = []
     for index, item in enumerate(items):
         if index not in merged_indices:
             result.append(item)
+            result_owners.append(owners[index])
         elif index in replacements:
             result.append(replacements[index])
+            result_owners.append(owners[index])
+    if merged_owners_out is not None:
+        merged_owners_out[:] = result_owners
     return result
 
 

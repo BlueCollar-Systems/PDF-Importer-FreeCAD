@@ -401,6 +401,128 @@ def test_an_in_memory_document_is_measured_from_its_bytes(tmp_path, plain):
     assert _same_bytes(page_data.text_items, from_file.text_items)
 
 
+# -- stacked-fraction ownership controls -------------------------------------
+
+_FRAC_RECT = pymupdf.Rect(200, 196, 280, 250)
+# Coordinates in display space (y down) for a vertically stacked 7/16 at 8pt Helvetica.
+# 11pt (~1.38 em) vertical separation keeps "7", "/" and "16" as three distinct
+# raw PDF spans while staying well inside the stacked-fraction merger window.
+_FRAC_NUMER = (230.0, 210.0, "7")
+_FRAC_SLASH = (231.0, 221.0, "/")
+_FRAC_DENOM = (228.0, 232.0, "16")
+
+
+def _draw_fraction_spans(page, spans, *, fontsize=8.0, color=(0, 0, 0)):
+    for x, y, text in spans:
+        page.insert_text((x, y), text, fontsize=fontsize, fontname="helv", color=color)
+
+
+def _add_text_stamp(doc, page, rect, spans, *, fontsize=8.0, color=(0, 0, 0)):
+    """Attach a /Stamp annotation whose normal appearance paints ``spans``."""
+    annot = page.add_stamp_annot(rect, stamp=0)
+    w, h = float(rect.width), float(rect.height)
+    r, g, b = (float(c) for c in color)
+    ops = [f"{r:.4f} {g:.4f} {b:.4f} rg"]
+    for x, y, text in spans:
+        # Form XObject space has origin at rect bottom-left, y pointing up.
+        lx = float(x) - float(rect.x0)
+        ly = float(rect.y1) - float(y)
+        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        ops.append(f"BT /F1 {fontsize:.2f} Tf 1 0 0 1 {lx:.2f} {ly:.2f} Tm ({escaped}) Tj ET")
+    xobj = doc.get_new_xref()
+    doc.update_object(
+        xobj,
+        f"<< /Type /XObject /Subtype /Form /FormType 1 "
+        f"/BBox [0 0 {w:.2f} {h:.2f}] "
+        f"/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>",
+    )
+    doc.update_stream(xobj, ("\n".join(ops) + "\n").encode("ascii"))
+    doc.xref_set_key(annot.xref, "AP", f"<< /N {xobj} 0 R >>")
+    return annot
+
+
+def test_stacked_fraction_painted_by_stamp_keeps_markup_ownership(tmp_path, plain):
+    def stamp_fraction(doc, page):
+        _add_text_stamp(doc, page, _FRAC_RECT, [_FRAC_NUMER, _FRAC_SLASH, _FRAC_DENOM])
+
+    path = _save(tmp_path, "D042_stamp_frac.pdf", after=stamp_fraction)
+    page_data = _assert_only_the_layer_changed(path)
+    _, _, content_text, markup_text = _split(page_data)
+    assert page_data.markups["text"].status == markups.STATUS_PROVEN
+    assert page_data.markups["text"].unproven == 0
+    assert len(page_data.markups["text"].indices) == 3  # all 3 raw spans proved
+    assert [t.text.strip() for t in markup_text] == ["7/16"]
+    assert all(t.text.strip() != "7/16" for t in content_text)
+    assert _text_placement(content_text) == _text_placement(plain.text_items)
+
+
+def test_mixed_ownership_stacked_fraction_stays_separately_switchable(tmp_path):
+    # Base drawing paints "7" and "16"; Stamp paints ONLY "/" in matching font,
+    # size and color. Without ownership separation they would merge into "7/16";
+    # with ownership separation they must NOT fuse, so hiding PDF MARKUPS
+    # restores the exact base drawing.
+    def base_digits(doc, page):
+        _draw_fraction_spans(page, [_FRAC_NUMER, _FRAC_DENOM])
+
+    def base_digits_plus_stamp_slash(doc, page):
+        _draw_fraction_spans(page, [_FRAC_NUMER, _FRAC_DENOM])
+        _add_text_stamp(doc, page, _FRAC_RECT, [_FRAC_SLASH])
+
+    plain_digits = _extract(_save(tmp_path, "D042_base_digits.pdf", after=base_digits))
+    mixed_path = _save(tmp_path, "D042_mixed_frac.pdf", after=base_digits_plus_stamp_slash)
+    # Control: prove the geometry/bindings really are a mergeable stacked 7/16
+    # when ownership is ignored.
+    unmeasured = _extract_unmeasured(mixed_path)
+    assert "7/16" in [t.text.strip() for t in unmeasured.text_items]
+
+    page_data = _extract(mixed_path)
+    _, _, content_text, markup_text = _split(page_data)
+    assert page_data.markups["text"].status == markups.STATUS_PROVEN
+    assert page_data.markups["text"].unproven == 0
+    assert [t.text.strip() for t in markup_text] == ["/"]
+    assert all(t.text.strip() != "7/16" for t in page_data.text_items)
+    assert sorted(t.text.strip() for t in content_text if t.text.strip() in {"7", "16", "/"}) == ["16", "7"]
+    assert _text_placement(content_text) == _text_placement(plain_digits.text_items)
+
+
+def test_stacked_fraction_on_base_drawing_stays_on_base_layer(tmp_path):
+    def base_fraction(doc, page):
+        _draw_fraction_spans(page, [_FRAC_NUMER, _FRAC_SLASH, _FRAC_DENOM])
+
+    def base_fraction_with_cloud(doc, page):
+        _draw_fraction_spans(page, [_FRAC_NUMER, _FRAC_SLASH, _FRAC_DENOM])
+        cloud(page)
+
+    plain_frac = _extract(_save(tmp_path, "D042_base_frac_plain.pdf", after=base_fraction))
+    page_data = _assert_markups_moved(
+        _save(tmp_path, "D042_base_frac_cloud.pdf", after=base_fraction_with_cloud), plain_frac)
+    _, _, content_text, markup_text = _split(page_data)
+    assert "7/16" in [t.text.strip() for t in content_text]
+    assert markup_text == []
+
+
+def test_markup_stacked_fraction_overlay_does_not_collapse_into_base_fraction(tmp_path):
+    # Base drawing has 7/16 AND a Stamp paints an identical 7/16 at the exact
+    # same coordinates/font/color. Both must stay separate so hiding markups
+    # leaves the base drawing's 7/16 intact.
+    def base_fraction(doc, page):
+        _draw_fraction_spans(page, [_FRAC_NUMER, _FRAC_SLASH, _FRAC_DENOM])
+
+    def overlaid(doc, page):
+        _draw_fraction_spans(page, [_FRAC_NUMER, _FRAC_SLASH, _FRAC_DENOM])
+        _add_text_stamp(doc, page, _FRAC_RECT, [_FRAC_NUMER, _FRAC_SLASH, _FRAC_DENOM])
+
+    plain_frac = _extract(_save(tmp_path, "D042_overlay_plain.pdf", after=base_fraction))
+    page_data = _extract(_save(tmp_path, "D042_overlay_both.pdf", after=overlaid))
+    _, _, content_text, markup_text = _split(page_data)
+    assert page_data.markups["text"].status == markups.STATUS_PROVEN
+    assert page_data.markups["text"].unproven == 0
+    assert len(page_data.markups["text"].indices) == 3
+    assert [t.text.strip() for t in markup_text] == ["7/16"]
+    assert "7/16" in [t.text.strip() for t in content_text]
+    assert _text_placement(content_text) == _text_placement(plain_frac.text_items)
+
+
 # -- the matcher itself ------------------------------------------------------
 
 def _row(seqno, name):

@@ -78,6 +78,35 @@ try:
     # PDFStrokeRGB is the source colour every drawing object keeps (no GUI needed).
     result["markup_stroke_colors"] = sorted({
         str(getattr(o, "PDFStrokeRGB", "")) for o in shapes if o.Name in in_markups} - {""})
+
+    # Exercise hiding PDF MARKUPS and inspect which objects remain visible.
+    if os.environ.get("BCS_PROBE_HIDE_MARKUPS") == "1" and markup_groups:
+        def hide_tree(obj):
+            if hasattr(obj, "Visibility"):
+                obj.Visibility = False
+            if is_group(obj):
+                for child in obj.Group:
+                    hide_tree(child)
+
+        for grp in markup_groups:
+            hide_tree(grp)
+        doc.recompute()
+        hidden_names = {
+            o.Name for o in doc.Objects
+            if hasattr(o, "Visibility") and not bool(o.Visibility)
+        }
+        result["hidden_markup_groups"] = [
+            {"name": g.Name, "visibility": bool(getattr(g, "Visibility", True))}
+            for g in markup_groups
+        ]
+        result["visible_edges_after_hide"] = sum(
+            len(o.Shape.Edges) for o in shapes if o.Name not in hidden_names
+        )
+        result["visible_texts_after_hide"] = sorted(
+            text_of(o) for o in doc.Objects
+            if "PDFSourceItemId" in o.PropertiesList and not is_group(o)
+            and o.Name not in hidden_names
+        )
     result["ok"] = True
 except BaseException:
     result["error"] = traceback.format_exc()[-3000:]
@@ -106,9 +135,9 @@ def _make_pdf(path: Path, with_markups: bool) -> None:
     doc.close()
 
 
-def _run(freecadcmd, tmp_path: Path, user_home, pdf: Path, layer_mode: str):
-    folder = tmp_path / layer_mode
-    folder.mkdir()
+def _run(freecadcmd, tmp_path: Path, user_home, pdf: Path, layer_mode: str, *, hide_markups: bool = False):
+    folder = tmp_path / (f"{layer_mode}_hide" if hide_markups else layer_mode)
+    folder.mkdir(parents=True, exist_ok=True)
     probe = folder / "markups_probe.py"
     probe.write_text(PROBE, encoding="utf-8")
     out, report, work = folder / "result.json", folder / "report.json", folder / "bc_temp"
@@ -116,7 +145,8 @@ def _run(freecadcmd, tmp_path: Path, user_home, pdf: Path, layer_mode: str):
     env = dict(os.environ, BCS_PROBE_REPO=str(REPO_ROOT), BCS_PROBE_PDF=str(pdf),
                BCS_PROBE_OUT=str(out), BCS_PROBE_REPORT=str(report),
                BCS_PROBE_LAYER_MODE=layer_mode, BC_PDF_TEMP_DIR=str(work),
-               FREECAD_USER_HOME=str(user_home))
+               FREECAD_USER_HOME=str(user_home),
+               BCS_PROBE_HIDE_MARKUPS="1" if hide_markups else "0")
     completed = subprocess.run([freecadcmd, str(probe)], env=env, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=600)
     assert out.is_file(), "probe wrote nothing (rc=%s)\n%s\n%s" % (
@@ -175,3 +205,53 @@ def test_a_sheet_without_markups_gets_no_group_and_no_report_block(
     result, report = _run(freecadcmd, tmp_path, freecad_user_home, pdf, "auto")
     assert result["markup_groups"] == []
     assert "pdf_markups" not in report["extra"]
+
+
+def _add_fraction_stamp(doc, page, spans):
+    import pymupdf
+
+    rect = pymupdf.Rect(200, 200, 280, 240)
+    annot = page.add_stamp_annot(rect, stamp=0)
+    ops = ["0 0 0 rg"]
+    for x, y, text in spans:
+        lx = float(x) - float(rect.x0)
+        ly = float(rect.y1) - float(y)
+        ops.append(f"BT /F1 8.00 Tf 1 0 0 1 {lx:.2f} {ly:.2f} Tm ({text}) Tj ET")
+    xobj = doc.get_new_xref()
+    doc.update_object(
+        xobj,
+        "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 80.00 40.00] "
+        "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>",
+    )
+    doc.update_stream(xobj, ("\n".join(ops) + "\n").encode("ascii"))
+    doc.xref_set_key(annot.xref, "AP", f"<< /N {xobj} 0 R >>")
+
+
+def test_hiding_pdf_markups_restores_base_drawing_including_mixed_fraction(
+        tmp_path, freecadcmd, freecad_user_home):
+    import pymupdf
+
+    # Base drawing has "7" and "16"; Stamp adds "/" in the same font/color/size.
+    base_pdf = tmp_path / "D042_mixed_base.pdf"
+    mixed_pdf = tmp_path / "D042_mixed_marked.pdf"
+    for path, with_stamp in ((base_pdf, False), (mixed_pdf, True)):
+        doc = pymupdf.open()
+        page = doc.new_page(width=612, height=396)
+        page.insert_text((50, 50), "JOB D042 MARK EX101", fontsize=12, fontname="helv")
+        page.draw_line((50, 80), (300, 80), color=(0, 0, 0), width=1)
+        page.insert_text((230, 214), "7", fontsize=8, fontname="helv")
+        page.insert_text((228, 230), "16", fontsize=8, fontname="helv")
+        if with_stamp:
+            _add_fraction_stamp(doc, page, [(232, 222, "/")])
+        doc.save(str(path))
+        doc.close()
+
+    base_res, _ = _run(freecadcmd, tmp_path / "base", freecad_user_home, base_pdf, "auto")
+    hidden_res, report = _run(
+        freecadcmd, tmp_path / "mixed", freecad_user_home, mixed_pdf, "auto", hide_markups=True
+    )
+    assert hidden_res["hidden_markup_groups"] == [{"name": hidden_res["markup_groups"][0]["name"], "visibility": False}]
+    assert hidden_res["visible_edges_after_hide"] == base_res["edges"]
+    assert hidden_res["visible_texts_after_hide"] == sorted(t for t, _ in base_res["text_items"])
+    assert report["extra"]["pdf_markups"]["text_items"] == 1
+    assert report["extra"]["pdf_markups"]["unproven_items"] == 0

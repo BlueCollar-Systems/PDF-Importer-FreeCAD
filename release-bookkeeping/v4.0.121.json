@@ -1,0 +1,22 @@
+{
+  "assets": [
+    {
+      "name": "FreeCAD-PDF-Importer-Setup_v4.0.121.attestation.json",
+      "sha256": "3253ea502626642c78ad611b2e1a3a3d558ce7a6b4b6d9d703f80e765795f7f6",
+      "size": 812
+    },
+    {
+      "name": "FreeCAD-PDF-Importer-Setup_v4.0.121.exe",
+      "sha256": "49d553f13a6a78e3a489bca8c027cc0cc1c530be468d7bcb38d0b0787bc5b22b",
+      "size": 19169039
+    },
+    {
+      "name": "FreeCAD-PDF-Importer_v4.0.121.zip",
+      "sha256": "d04f8bff9b3d299b4a3796b85afed08295b14cfea83e83620ae13ddaf5efd2e7",
+      "size": 73332839
+    }
+  ],
+  "schema": "bcs.release_bookkeeping/1.0",
+  "tag": "v4.0.121",
+  "target": "4d37aa4ae6fe4e90a3e857a62224e05172cda61a"
+}

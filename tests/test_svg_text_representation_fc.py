@@ -1941,6 +1941,42 @@ def test_core_item_svg_adapter_returns_exact_ladder_delivery_contract(monkeypatc
     assert result["evidence"]["matched_placement_indices"] == [0]
 
 
+@pytest.mark.parametrize("svg_mode", ["glyphs", "geometry"])
+def test_verified_svg_owners_survive_next_3d_items_rollback(monkeypatch, svg_mode):
+    from test_freecad_representation_contract import (
+        FakePlacement, FakeRotation, _canonical_3d_item, _found_font_resolution,
+    )
+    _install_renderer(monkeypatch)
+    doc, group = FakeDocument(), FakeGroup()
+    group.Document = doc
+    opts = core.ImportOptions(text_mode="3d_text")
+    core._prepare_native_text_object_index(opts, doc, refresh=True)
+    saved = []
+    for index, bounds in enumerate(((8., 18., 18., 27.), (28., 18., 38., 27.))):
+        item = _source_item(bbox=bounds, requested_type="3d_text", source_item_id=f"p1:b0:l{index}:s0")
+        receipt = core._deliver_text_item_svg(item, svg_mode, opts, pdf_path="fixture.pdf",
+            page_h=100., page_w=100., scale=1., fc_doc=doc, parent_group=group)
+        saved.extend(receipt["created_entity_ids"])
+
+    next_item = _canonical_3d_item("NEXT", span_index=1)
+    monkeypatch.setattr(core, "_resolve_shapestring_font_path_with_evidence",
+                        lambda *a, **k: _found_font_resolution(next_item))
+    monkeypatch.setattr(core, "Draft", SimpleNamespace())
+    monkeypatch.setattr(core, "Vector", FakeVector)
+    monkeypatch.setattr(core, "Placement", FakePlacement)
+    monkeypatch.setattr(core, "Rotation", FakeRotation)
+    def fail_after_creation(*args, **kwargs):
+        doc.addObject("Part::Feature", "Unverified")
+        raise RuntimeError("synthetic creation failed after insertion")
+    monkeypatch.setattr(core, "_create_verified_compound_text3d_entity", fail_after_creation)
+    with pytest.raises(core.TextRepresentationFailure) as failure:
+        core._deliver_text_item_3d(next_item, "3d_text", opts, text_group=group, page_h=100., scale=1.)
+    assert failure.value.attempt["cleanup_complete"]
+    assert any(name.startswith("Unverified") for name in doc.removed)
+    assert [o.Name for o in doc.Objects] == ["UserObject", *saved]
+    assert [o.Name for o in group.objects] == saved
+
+
 def test_core_item_svg_rejects_duplicate_live_child_identity_claims(monkeypatch):
     item = _source_item(
         bbox=(8.0, 18.0, 38.0, 27.0),

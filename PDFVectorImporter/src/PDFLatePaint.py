@@ -151,8 +151,13 @@ def _native_face(doc, parent, name, rectangles, data):
     return obj
 
 
-def apply_final_paints(page, *, page_number, pdf_sha256, doc, parent, objects, mapper, scale):
-    """Apply a bounded final-paint suffix after native text has been verified."""
+def apply_final_paints(page, *, page_number, pdf_sha256, doc, parent, objects, mapper, scale,
+                       parent_for=None):
+    """Apply a bounded final-paint suffix after native text has been verified.
+
+    ``parent_for(source_paint_order)``, when given, chooses each display's group
+    (a PDF markup's display goes where its source object went).
+    """
     rows = final_rows(page)
     if not rows:
         return []
@@ -212,11 +217,12 @@ def apply_final_paints(page, *, page_number, pdf_sha256, doc, parent, objects, m
                 "source_stroke_width_pdf": row["width"], "source_geometry_z_mm": 0.,
                 "display_z_mm": top + .01 + index * .002, "raster_crops_subtracted": len(cutters)}
         created = []
+        target = parent_for(row["seqno"]) if parent_for is not None else parent
         for paint_index, rect in enumerate(paint_rectangles(bounds, row["width"] * scale)):
             pieces = subtract_rectangles(rect, cutters)
             color = row["fill"] if paint_index == 0 else row["color"]
             opacity = row["fill_opacity"] if paint_index == 0 else 1.
-            obj = _native_face(doc, parent, "PDF_Final_Paint", pieces,
+            obj = _native_face(doc, target, "PDF_Final_Paint", pieces,
                                dict(data, rgb=list(color), opacity=opacity, paint_part=paint_index))
             if obj is not None:
                 created.append(obj.Name)

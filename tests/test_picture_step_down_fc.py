@@ -100,7 +100,7 @@ def test_a_placed_picture_is_not_listed(host, monkeypatch):
 
 
 def test_embedded_pictures_a_page_could_not_place_are_listed(host, monkeypatch):
-    def refuse(*_args):
+    def refuse(*_args, **_kwargs):
         raise OSError("could not copy the picture into the document cache")
 
     monkeypatch.setattr(core, "_import_embedded_images_as_planes", refuse)

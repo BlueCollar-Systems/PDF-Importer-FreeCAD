@@ -13215,19 +13215,25 @@ def _compound_clip_fill_shape(path_group, page_h, opts, scale):
 
 def _add_clipped_stroke(row, fc_doc, parent, opts, page_num, page_h, scale, color):
     """Use the clipped pen outline, including ink where the centerline misses a corner."""
-    points = [_to_fc(p, page_h, opts, scale) for p in row["bcs_clipped_stroke_polygon"]]
-    obj = wire = None
+    polygons = row.get("bcs_visible_pen_parts", (row["bcs_clipped_stroke_polygon"],))
+    obj = None
     degraded = None
     try:
-        wire = Part.makePolygon(points + points[:1])
+        wires = []
+        for polygon in polygons:
+            points = [_to_fc(p, page_h, opts, scale) for p in polygon]
+            wires.append(Part.makePolygon(points + points[:1]))
         try:
-            shape = Part.Face(wire)
-            if not shape.isValid() or shape.Area <= 0:
-                raise ValueError("clipped stroke did not form a valid face")
-            if shape.normalAt(0, 0).z < 0:
-                shape.reverse()
+            faces = [Part.Face(wire) for wire in wires]
+            for face in faces:
+                if not face.isValid() or face.Area <= 0:
+                    raise ValueError("clipped stroke did not form a valid face")
+                if face.normalAt(0, 0).z < 0:
+                    face.reverse()
+            shape = faces[0] if len(faces) == 1 else Part.makeCompound(faces)
         except (RuntimeError, ValueError, TypeError) as exc:
-            shape, degraded = wire, exc
+            shape = wires[0] if len(wires) == 1 else Part.makeCompound(wires)
+            degraded = exc
         obj = fc_doc.addObject("Part::Feature", "ClippedStroke")
         obj.Shape = shape
         obj.addProperty("App::PropertyInteger", "PDFSourceStrokeSeqno", "PDF Source")
@@ -13699,6 +13705,21 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
     # builds no fills, so it reports nothing about them.
     if not placed_full_page_raster_background:
         _record_clip_fill_issues(opts, page_num, page_clip_fill_issues)
+
+    if (not placed_full_page_raster_background and opts.hatch_to_faces and not n_images
+            and opts.hatch_mode in ("import", "group") and fitz is not None and isinstance(page, fitz.Page)):
+        try:
+            from .PDFVisibleStrokes import visible_strokes
+        except ImportError:
+            from PDFVisibleStrokes import visible_strokes
+        try:
+            drawings, occlusions = visible_strokes(page, drawings, fitz, map_dashes=opts.map_dashes)
+            n_drawings = len(drawings)
+            if occlusions:
+                opts._report_extra.setdefault("source_stroke_occlusions", []).append(
+                    {"page": page_num, "strokes": occlusions})
+        except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            _warn(f"Could not resolve opaque stroke covers on page {page_num}: {exc}")
 
     # ── Hatch detection ──
     hatch_indices = set()

@@ -1142,8 +1142,8 @@ def _extract_text(
     if markup_out is not None and merged_owners is not None:
         markup_out["item_ids"] = [
             item.id
-            for item, is_markup in zip(items, merged_owners)
-            if is_markup
+            for index, item in enumerate(items)
+            if merged_owners[index]
         ]
     return items
 

@@ -203,7 +203,11 @@ def test_without_sheet_numbers_pairs_by_page_and_says_so(tmp_path):
     result = _compare(tmp_path, [{"title": False}], [{"title": False, "member": "W8x35"}])
     (pair,) = result["pairs"]
     assert pair["paired_by"] == "page_index"
+    assert pair["needs_confirmation"] is True
     assert "paired by page number" in pair["pair_note"]
+    assert pair["warnings"] and "Confirm sheet pairing" in pair["warnings"][0]
+    assert result["summary"]["sheets_needing_confirmation"] == 1
+    assert result["warnings"] and "Confirm sheet pairing" in result["warnings"][0]
     assert _kinds(pair) == ["text_changed"]
 
 
@@ -317,6 +321,9 @@ def test_cli_writes_json_and_clouded_review_pdf(tmp_path, capsys):
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["schema"] == rc.SCHEMA
     assert data["summary"]["sheets_changed"] == 2  # E-1 edited, E-3 new
+    assert data["summary"]["sheets_needing_confirmation"] == 0
+    assert data["warnings"] == []
+    assert all(p["needs_confirmation"] is False and p["warnings"] == [] for p in data["pairs"])
 
     review = pymupdf.open(str(out_pdf))
     try:
@@ -325,16 +332,134 @@ def test_cli_writes_json_and_clouded_review_pdf(tmp_path, capsys):
         first = review[0].get_text()
         assert "W8x31" in first and "W8x35" in first
         assert "NEW SHEET" in first
+        assert "CONFIRM PAIRING" not in first
         names = {v["name"] for v in review.get_ocgs().values()}
         assert "REV CHANGES" in names
-        # The E-1 sheet (first new page) carries a red cloud around the change.
+        # The E-1 sheet (first new page) carries a red cloud around the change
+        # and no unconfirmed-pairing banner because all sheets paired by number.
         sheet = review[listing]
+        assert "UNCONFIRMED SHEET PAIRING" not in sheet.get_text()
         red = [d for d in sheet.get_drawings()
                if d.get("color") and d["color"][0] > 0.8 and d["color"][1] < 0.1]
         assert red
         cloud = pymupdf.Rect(red[0]["rect"])
         change = data["pairs"][0]["changes"][0]["bbox"]
         assert cloud.contains(pymupdf.Rect(change))
+    finally:
+        review.close()
+
+
+def test_reordered_duplicate_and_unnumbered_sheets_flag_confirmation(tmp_path, capsys):
+    # Reversed 4-sheet set: one unique S-1, two distinct drawings sharing S-2,
+    # and one sheet with no printed sheet number. S-1 must match cleanly across
+    # the move; every fallback page-index pair must flag confirmation in JSON,
+    # in the front listing, and directly on the affected sheet pages.
+    s1 = {"sheet": "S-1", "member": "W8x31"}
+    s2_a = {"sheet": "S-2", "member": "W10x22"}
+    s2_b = {"sheet": "S-2", "member": "W14x30"}
+    unnum = {"title": False, "member": "W16x26"}
+    old = _pdf(tmp_path / "old.pdf", [s1, s2_a, s2_b, unnum])
+    new = _pdf(tmp_path / "new.pdf", [unnum, s2_b, s2_a, s1])
+    out_json = tmp_path / "changes.json"
+    out_pdf = tmp_path / "review.pdf"
+
+    cli = _load_cli()
+    code = cli.main([str(old), str(new), "--out-json", str(out_json), "--out-pdf", str(out_pdf)])
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "3 needing pairing confirmation" in printed
+    assert "[CONFIRM PAIRING]" in printed
+    assert "WARNING: Confirm sheet pairing" in printed
+
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["summary"]["sheets_paired_by_number"] == 1
+    assert data["summary"]["sheets_paired_by_index"] == 3
+    assert data["summary"]["sheets_needing_confirmation"] == 3
+    assert data["warnings"] and "Confirm sheet pairing before trusting change clouds" in data["warnings"][0]
+
+    by_new = {p["new_page"]: p for p in data["pairs"]}
+    # Unique S-1 moved from page 1 to page 4 with zero changes and zero warnings.
+    p_s1 = by_new[4]
+    assert p_s1["sheet"] == "S-1"
+    assert p_s1["old_page"] == 1
+    assert p_s1["paired_by"] == "sheet_number"
+    assert p_s1["needs_confirmation"] is False
+    assert p_s1["status"] == "unchanged"
+    assert p_s1["warnings"] == []
+
+    # Both duplicate S-2 sheets fell back to page position and drew clouds.
+    for new_p in (2, 3):
+        pair = by_new[new_p]
+        assert pair["paired_by"] == "page_index"
+        assert pair["needs_confirmation"] is True
+        assert pair["areas"], f"expected cloud on duplicate S-2 page {new_p}"
+        assert pair["warnings"], f"expected non-empty warnings on duplicate S-2 page {new_p}"
+        assert "Confirm sheet pairing before trusting change clouds" in pair["warnings"][0]
+        assert "not unique" in pair["warnings"][0]
+
+    # The unnumbered sheet fell back to page position (no clouds, still unconfirmed).
+    p_unnum = by_new[1]
+    assert p_unnum["paired_by"] == "page_index"
+    assert p_unnum["needs_confirmation"] is True
+    assert p_unnum["warnings"]
+    assert "Confirm sheet pairing before trusting change clouds" in p_unnum["warnings"][0]
+    assert "no sheet number read" in p_unnum["warnings"][0]
+
+    review = pymupdf.open(str(out_pdf))
+    try:
+        listing_count = review.page_count - 4
+        assert listing_count >= 1
+        listing_text = "\n".join(review[i].get_text() for i in range(listing_count))
+        assert "[CONFIRM PAIRING]" in listing_text
+        assert "WARNING: Confirm sheet pairing" in listing_text
+
+        # Confirmed S-1 sheet (new page 4) stays clean of unconfirmed banners.
+        s1_text = review[listing_count + 3].get_text()
+        assert "UNCONFIRMED SHEET PAIRING" not in s1_text
+
+        # Both clouded S-2 sheets carry the conspicuous top banner AND unconfirmed cloud label.
+        for new_p in (2, 3):
+            page = review[listing_count + new_p - 1]
+            text = page.get_text()
+            assert "UNCONFIRMED SHEET PAIRING - CONFIRM BEFORE TRUSTING CHANGE CLOUDS" in text
+            assert "not unique" in text
+            assert "R1" in text and "[UNCONFIRMED PAIR]" in text
+            amber = [d for d in page.get_drawings()
+                     if d.get("fill") and d["fill"][0] > 0.95 and d["fill"][1] > 0.9 and d["fill"][2] < 0.85]
+            assert amber, f"expected amber confirmation banner box on page {new_p}"
+            assert pymupdf.Rect(amber[0]["rect"]).y0 < 30.0
+
+        # Unnumbered sheet (new page 1) also carries a confirmation banner even with zero clouds.
+        unnum_text = review[listing_count].get_text()
+        assert "UNCONFIRMED SHEET PAIRING" in unnum_text
+        assert "no sheet number read" in unnum_text
+    finally:
+        review.close()
+
+
+def test_rotated_unconfirmed_sheet_banner_is_upright_and_inside_page(tmp_path):
+    old = _pdf(tmp_path / "old.pdf", [{"title": False}], rotate=90)
+    new = _pdf(tmp_path / "new.pdf", [{"title": False, "member": "W8x35"}], rotate=90)
+    result = rc.compare_pdfs(str(old), str(new))
+    (pair,) = result["pairs"]
+    assert pair["needs_confirmation"] is True
+    out = tmp_path / "review.pdf"
+    listing = rc.write_review_pdf(str(new), result, str(out))
+    review = pymupdf.open(str(out))
+    try:
+        page = review[listing]
+        pw, ph = float(page.rect.width), float(page.rect.height)
+        data = extract_page(page, 1, scale=rc.PT_PER_MM, flip_y=False, detect_arcs=False)
+        banner_texts = [t for t in data.text_items if "UNCONFIRMED SHEET PAIRING" in t.text]
+        assert banner_texts
+        for item in banner_texts:
+            assert abs(item.rotation) < 1.0
+            assert 0.0 <= item.bbox[0] and item.bbox[2] <= pw
+            assert 0.0 <= item.bbox[1] and item.bbox[3] <= ph
+        labels = [t for t in data.text_items if t.text == "R1"]
+        assert labels and abs(labels[0].rotation) < 1.0
+        tags = [t for t in data.text_items if t.text == "[UNCONFIRMED PAIR]"]
+        assert tags and abs(tags[0].rotation) < 1.0
     finally:
         review.close()
 
@@ -430,17 +555,26 @@ def test_pairing_rules():
     pairs = rc.pair_sheets(_ids("E-1", "E-2"), _ids("E-2", "E-1", "E-3"))
     got = {(p["old_index"], p["new_index"], p["paired_by"]) for p in pairs}
     assert got == {(1, 0, "sheet_number"), (0, 1, "sheet_number"), (None, 2, "only_in_new")}
+    assert all(p["needs_confirmation"] is False for p in pairs)
     pairs = rc.pair_sheets(_ids("E-1", "E-2"), _ids("E-1"))
     assert {(p["old_index"], p["new_index"], p["paired_by"]) for p in pairs} == {
         (0, 0, "sheet_number"), (1, None, "only_in_old")}
+    assert all(p["needs_confirmation"] is False for p in pairs)
     # One-sheet files whose numbers differ are still the same drawing.
     (pair,) = rc.pair_sheets(_ids("E-1"), _ids("E-1A"))
     assert pair["paired_by"] == "page_index" and "do not match" in pair["pair_note"]
+    assert pair["needs_confirmation"] is True
     # Duplicate numbers are not trusted; those pages fall back to the index.
     pairs = rc.pair_sheets(_ids("E-1", "E-2", "X", "X"), _ids("E-1", "E-2", "X", "X"))
     assert [p["paired_by"] for p in pairs] == [
         "sheet_number", "sheet_number", "page_index", "page_index"]
+    assert [p["needs_confirmation"] for p in pairs] == [False, False, True, True]
     assert "not unique" in pairs[2]["pair_note"]
+    # Unpaired loose sheets (missing/duplicate sheet numbers) also require confirmation.
+    pairs = rc.pair_sheets(_ids("E-1", "E-2"), _ids("E-1", "E-2", ""))
+    assert pairs[2]["paired_by"] == "only_in_new"
+    assert pairs[2]["needs_confirmation"] is True
+    assert "no sheet number read" in pairs[2]["pair_note"]
     # Few numbers match: the matched sheet still pairs by number; the rest
     # pair by page (an unmatched number is more likely misread), with a note.
     pairs = rc.pair_sheets(_ids("E-1", "X1", "X2", "X3"), _ids("Y0", "Y1", "Y2", "E-1"))
@@ -452,6 +586,7 @@ def test_pairing_rules():
     note = next(p["pair_note"] for p in pairs if p["old_index"] == 1)
     assert "sheet numbers differ (X1 / Y1)" in note
     assert "only 1 of 4 sheet numbers matched" in note
+    assert [p["needs_confirmation"] for p in pairs] == [True, True, True, False]
 
 
 def test_bbox_to_model_matches_extract_page_mapping():

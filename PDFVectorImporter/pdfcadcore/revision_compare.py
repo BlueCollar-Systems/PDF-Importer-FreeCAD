@@ -492,12 +492,15 @@ def pair_sheets(old_ids: Sequence[SheetId], new_ids: Sequence[SheetId]) -> List[
             ni = i if i < n_new else None
             if oi is not None and ni is not None:
                 pairs.append({"old_index": oi, "new_index": ni, "paired_by": "page_index",
+                              "needs_confirmation": True,
                               "pair_note": f"paired by page number: {why}"})
             elif ni is not None:
                 pairs.append({"old_index": None, "new_index": ni, "paired_by": "only_in_new",
+                              "needs_confirmation": True,
                               "pair_note": f"no page {i + 1} in the old set ({why})"})
             else:
                 pairs.append({"old_index": oi, "new_index": None, "paired_by": "only_in_old",
+                              "needs_confirmation": True,
                               "pair_note": f"no page {i + 1} in the new set ({why})"})
         return pairs
 
@@ -509,6 +512,7 @@ def pair_sheets(old_ids: Sequence[SheetId], new_ids: Sequence[SheetId]) -> List[
         used_new.add(ni)
         note = "" if oi == ni else f"sheet moved from page {oi + 1} to page {ni + 1}"
         pairs.append({"old_index": oi, "new_index": ni, "paired_by": "sheet_number",
+                      "needs_confirmation": False,
                       "pair_note": note})
 
     rest_old = [i for i in range(n_old) if i not in used_old]
@@ -547,13 +551,30 @@ def pair_sheets(old_ids: Sequence[SheetId], new_ids: Sequence[SheetId]) -> List[
         if weak:
             why.append(f"only {len(common)} of {smaller} sheet numbers matched between the revisions")
         pairs.append({"old_index": oi, "new_index": ni, "paired_by": "page_index",
+                      "needs_confirmation": True,
                       "pair_note": "paired by page number: " + "; ".join(why)})
-    for ni in only_new + loose_new:
+    for ni in only_new:
         pairs.append({"old_index": None, "new_index": ni, "paired_by": "only_in_new",
+                      "needs_confirmation": False,
                       "pair_note": "sheet is only in the new set"})
-    for oi in only_old + loose_old:
+    for ni in loose_new:
+        reason = ("no sheet number read" if not new_ids[ni].key
+                  else (f"sheet number {new_ids[ni].value} not unique" if new_ids[ni].key not in new_map
+                        else f"only {len(common)} of {smaller} sheet numbers matched between the revisions"))
+        pairs.append({"old_index": None, "new_index": ni, "paired_by": "only_in_new",
+                      "needs_confirmation": True,
+                      "pair_note": f"unpaired new page {ni + 1}: {reason}"})
+    for oi in only_old:
         pairs.append({"old_index": oi, "new_index": None, "paired_by": "only_in_old",
+                      "needs_confirmation": False,
                       "pair_note": "sheet is only in the old set"})
+    for oi in loose_old:
+        reason = ("no sheet number read" if not old_ids[oi].key
+                  else (f"sheet number {old_ids[oi].value} not unique" if old_ids[oi].key not in old_map
+                        else f"only {len(common)} of {smaller} sheet numbers matched between the revisions"))
+        pairs.append({"old_index": oi, "new_index": None, "paired_by": "only_in_old",
+                      "needs_confirmation": True,
+                      "pair_note": f"unpaired old page {oi + 1}: {reason}"})
     pairs.sort(key=lambda p: (p["new_index"] if p["new_index"] is not None else 10 ** 6,
                               p["old_index"] if p["old_index"] is not None else 10 ** 6))
     return pairs
@@ -1798,6 +1819,38 @@ def _sheet_label(sid: Optional[SheetId], index: Optional[int]) -> str:
     return f"page {index + 1}" if index is not None else "?"
 
 
+def _needs_pairing_confirmation(entry: Dict[str, Any]) -> bool:
+    return bool(entry.get("needs_confirmation") or entry.get("paired_by") == "page_index")
+
+
+def _pairing_warning(entry: Dict[str, Any]) -> Optional[str]:
+    """Plain-English warning when sheet pairing fell back and needs confirmation."""
+    if not _needs_pairing_confirmation(entry):
+        return None
+    note = str(entry.get("pair_note") or "").strip()
+    if entry.get("paired_by") == "page_index":
+        detail = note or "paired by page position instead of a unique sheet number"
+        return (
+            f"Confirm sheet pairing before trusting change clouds: old page {entry.get('old_page')} "
+            f"and new page {entry.get('new_page')} were {detail}. "
+            "Verify these two pages are the same drawing before acting on reported changes."
+        )
+    if entry.get("paired_by") == "only_in_new":
+        detail = note or "no unique sheet number was available to pair this page"
+        return (
+            f"Confirm sheet pairing before trusting added-sheet cloud: new page {entry.get('new_page')} "
+            f"was treated as only in the new set ({detail}). "
+            "Verify this sheet was actually added rather than reordered or renumbered."
+        )
+    if entry.get("paired_by") == "only_in_old":
+        detail = note or "no unique sheet number was available to pair this page"
+        return (
+            f"Confirm sheet pairing: old page {entry.get('old_page')} was treated as only in the old set "
+            f"({detail}). Verify this sheet was actually removed rather than reordered or renumbered."
+        )
+    return f"Confirm sheet pairing before trusting change clouds: {note or 'sheet pairing is unconfirmed'}."
+
+
 def compare_documents(old_doc, new_doc, cfg: Optional[CompareConfig] = None,
                       old_name: str = "", new_name: str = "",
                       progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
@@ -1814,6 +1867,7 @@ def compare_documents(old_doc, new_doc, cfg: Optional[CompareConfig] = None,
         oi, ni = p["old_index"], p["new_index"]
         osid = old_ids[oi] if oi is not None else None
         nsid = new_ids[ni] if ni is not None else None
+        needs_confirm = bool(p.get("needs_confirmation", p["paired_by"] == "page_index"))
         entry: Dict[str, Any] = {
             "sheet": _sheet_label(nsid if nsid is not None else osid, ni if ni is not None else oi),
             "old_page": oi + 1 if oi is not None else None,
@@ -1821,6 +1875,7 @@ def compare_documents(old_doc, new_doc, cfg: Optional[CompareConfig] = None,
             "old_sheet_id": osid.to_dict() if osid is not None else None,
             "new_sheet_id": nsid.to_dict() if nsid is not None else None,
             "paired_by": p["paired_by"],
+            "needs_confirmation": needs_confirm,
             "pair_note": p["pair_note"],
         }
         if progress:
@@ -1849,6 +1904,9 @@ def compare_documents(old_doc, new_doc, cfg: Optional[CompareConfig] = None,
                 "areas": [],
                 "warnings": [],
             })
+        pair_warn = _pairing_warning(entry)
+        if pair_warn:
+            entry["warnings"] = [pair_warn] + list(entry.get("warnings", []))
         pairs_out.append(entry)
         gc.collect()
 
@@ -1863,6 +1921,19 @@ def compare_documents(old_doc, new_doc, cfg: Optional[CompareConfig] = None,
         w = damaged_pdf_warning(doc)
         if w:
             warnings.append(f"{label} file: {w}")
+    uncertain_pairs = [e for e in pairs_out if _needs_pairing_confirmation(e)]
+    if uncertain_pairs:
+        labels = [
+            f"{e['sheet']} (old p.{e['old_page'] or '-'} / new p.{e['new_page'] or '-'})"
+            for e in uncertain_pairs[:8]
+        ]
+        extra = f" (+{len(uncertain_pairs) - 8} more)" if len(uncertain_pairs) > 8 else ""
+        noun = "sheet pair needs" if len(uncertain_pairs) == 1 else "sheet pairs need"
+        warnings.append(
+            f"Confirm sheet pairing before trusting change clouds: {len(uncertain_pairs)} {noun} "
+            "confirmation because sheet numbers were missing, duplicated, or did not match: "
+            + ", ".join(labels) + extra
+        )
     return {
         "schema": SCHEMA,
         "old": {"name": old_name, "pages": old_doc.page_count},
@@ -1875,6 +1946,7 @@ def compare_documents(old_doc, new_doc, cfg: Optional[CompareConfig] = None,
             "sheets_changed": sum(1 for e in pairs_out if e["status"] != "unchanged"),
             "sheets_paired_by_number": sum(1 for e in pairs_out if e["paired_by"] == "sheet_number"),
             "sheets_paired_by_index": sum(1 for e in pairs_out if e["paired_by"] == "page_index"),
+            "sheets_needing_confirmation": len(uncertain_pairs),
             "change_areas": sum(len(e.get("areas", [])) for e in pairs_out),
             "changes": sum(len(e.get("changes", [])) for e in pairs_out),
             "by_kind": dict(sorted(by_kind.items())),
@@ -1909,10 +1981,104 @@ def compare_pdfs(old_path: str, new_path: str, cfg: Optional[CompareConfig] = No
 
 _RED = (0.86, 0.0, 0.0)
 _GHOST = (0.0, 0.35, 0.9)
+_WARN_FILL = (1.0, 0.95, 0.76)
+_WARN_BORDER = (0.78, 0.28, 0.0)
+_WARN_TEXT = (0.62, 0.14, 0.0)
+_WARN_DETAIL = (0.18, 0.10, 0.0)
 
 
 def _latin1(text: str) -> str:
     return "".join(ch if ord(ch) < 256 else "?" for ch in str(text))
+
+
+def _wrap_to_width(text: str, fontname: str, fontsize: float, max_width: float,
+                   max_lines: int = 2) -> List[str]:
+    """Word-wrap text to fit ``max_width`` points, clamping to ``max_lines``."""
+    import pymupdf as _fz  # type: ignore
+
+    clean = _latin1(re.sub(r"\s+", " ", str(text or "")).strip())
+    if not clean:
+        return []
+    words = clean.split(" ")
+    lines: List[str] = []
+    cur = ""
+    for word in words:
+        cand = word if not cur else cur + " " + word
+        if _fz.get_text_length(cand, fontname=fontname, fontsize=fontsize) <= max_width:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = word
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    if len(lines) == max_lines:
+        # Ensure the final line fits inside max_width; add ellipsis if truncated.
+        used_words = sum(len(ln.split(" ")) for ln in lines)
+        truncated = used_words < len(words)
+        last = lines[-1] + ("..." if truncated else "")
+        while len(last) > 4 and _fz.get_text_length(last, fontname=fontname, fontsize=fontsize) > max_width:
+            last = last[:-4].rstrip() + "..."
+        lines[-1] = last
+    return lines
+
+
+def _draw_confirmation_banner(page, entry: Dict[str, Any], ocg: int) -> None:
+    """Draw a high-contrast pairing-confirmation banner across the top of a sheet."""
+    import pymupdf as _fz  # type: ignore
+
+    pw, ph = float(page.rect.width), float(page.rect.height)
+    der = page.derotation_matrix
+    margin = min(12.0, pw * 0.04, ph * 0.04)
+    x0, x1 = margin, max(margin + 60.0, pw - margin)
+    pad_x = 8.0
+    pad_y = 6.0
+    inner_w = max(40.0, (x1 - x0) - 2.0 * pad_x)
+
+    if entry.get("areas"):
+        headline = "UNCONFIRMED SHEET PAIRING - CONFIRM BEFORE TRUSTING CHANGE CLOUDS"
+    else:
+        headline = "UNCONFIRMED SHEET PAIRING - CONFIRM BEFORE TRUSTING THIS COMPARISON"
+
+    head_size = 10.5
+    while head_size > 6.5 and _fz.get_text_length(headline, fontname="hebo", fontsize=head_size) > inner_w:
+        head_size -= 0.5
+    head_lines = _wrap_to_width(headline, "hebo", head_size, inner_w, max_lines=2)
+
+    if entry.get("paired_by") == "page_index":
+        note = str(entry.get("pair_note") or "paired by page position").strip()
+        detail = f"Old page {entry.get('old_page')} vs new page {entry.get('new_page')} - {note}"
+    else:
+        detail = str(entry.get("pair_note") or "sheet pairing could not be verified by a unique sheet number").strip()
+    detail_size = min(8.5, head_size - 1.0) if head_size >= 8.0 else 6.5
+    detail_lines = _wrap_to_width(detail, "helv", detail_size, inner_w, max_lines=2)
+
+    head_lead = head_size + 2.5
+    detail_lead = detail_size + 2.2
+    banner_h = pad_y * 2.0 + len(head_lines) * head_lead + len(detail_lines) * detail_lead + 1.0
+    y0 = margin
+    y1 = min(ph - margin, y0 + banner_h)
+
+    shape = page.new_shape()
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    shape.draw_polyline([_fz.Point(p) * der for p in corners])
+    shape.finish(color=_WARN_BORDER, fill=_WARN_FILL, width=1.6, closePath=True, oc=ocg)
+    shape.commit(overlay=True)
+
+    ty = y0 + pad_y
+    for line in head_lines:
+        ty += head_size
+        page.insert_text(_fz.Point(x0 + pad_x, ty) * der, line, fontsize=head_size,
+                         fontname="hebo", color=_WARN_TEXT, rotate=page.rotation, oc=ocg)
+        ty += 2.5
+    ty += 1.0
+    for line in detail_lines:
+        ty += detail_size
+        page.insert_text(_fz.Point(x0 + pad_x, ty) * der, line, fontsize=detail_size,
+                         fontname="helv", color=_WARN_DETAIL, rotate=page.rotation, oc=ocg)
+        ty += 2.2
 
 
 def _cloud(shape, page, box: BBox, bump: float = 9.0) -> None:
@@ -1965,17 +2131,18 @@ def _listing_lines(result: Dict[str, Any], max_lines_per_area: int = 40) -> List
                  "check the clouded areas against the drawing before cutting steel."),
     ]
     for w in result.get("warnings", []):
-        lines.append(("note", "WARNING: " + w))
+        lines.append(("warn", "WARNING: " + w))
     for e in result["pairs"]:
         head = f"Sheet {e['sheet']}  -  new page {e['new_page'] or '-'}, old page {e['old_page'] or '-'}"
         status = {"unchanged": "no changes", "changed": f"{len(e.get('areas', []))} change areas",
                   "added_sheet": "NEW SHEET (only in the new set)",
                   "removed_sheet": "SHEET REMOVED (only in the old set)"}.get(e["status"], e["status"])
-        lines.append(("h2", f"{head}: {status}"))
+        confirm_tag = "  [CONFIRM PAIRING]" if _needs_pairing_confirmation(e) else ""
+        lines.append(("h2", f"{head}: {status}{confirm_tag}"))
         if e.get("pair_note"):
             lines.append(("note", e["pair_note"]))
         for w in e.get("warnings", []):
-            lines.append(("note", "WARNING: " + w))
+            lines.append(("warn", "WARNING: " + w))
         by_id = {c["id"]: c for c in e.get("changes", [])}
         for area in e.get("areas", []):
             lines.append(("h3", f"{area['label']}: {area['summary']}"))
@@ -2025,36 +2192,56 @@ def write_review_pdf(new_path: str, result: Dict[str, Any], out_path: str,
     try:
         ocg = doc.add_ocg(layer_name, on=True)
         for e in result["pairs"]:
-            if not e.get("new_page") or not e.get("areas"):
+            if not e.get("new_page"):
+                continue
+            needs_confirm = _needs_pairing_confirmation(e)
+            areas = e.get("areas") or []
+            if not areas and not needs_confirm:
                 continue
             page = doc[e["new_page"] - 1]
             pw, ph = float(page.rect.width), float(page.rect.height)
             der = page.derotation_matrix
-            ghosts = [c["old_points"] for c in e.get("changes", [])
-                      if c.get("old_points") and len(c["old_points"]) >= 2]
-            shape = page.new_shape()
-            if ghosts:
-                # Removed line work, dashed blue, so the cloud is not empty.
-                for pts in ghosts:
-                    shape.draw_polyline([_fz.Point(x, y) * der for x, y in pts])
-                shape.finish(color=_GHOST, width=0.7, dashes="[3 2] 0", closePath=False, oc=ocg)
-            for area in e["areas"]:
-                _cloud(shape, page, _inside(area["bbox"], pw, ph))
-            shape.finish(color=_RED, width=1.4, closePath=False, oc=ocg)
-            shape.commit(overlay=True)
-            for area in e["areas"]:
-                x0, y0 = _inside(area["bbox"], pw, ph)[:2]
-                anchor = (max(2.0, x0 - 2.0), max(11.0, y0 - 11.0))
-                page.insert_text(_fz.Point(anchor) * der, area["label"], fontsize=11,
-                                 fontname="hebo", color=_RED, rotate=page.rotation, oc=ocg)
+            if needs_confirm:
+                _draw_confirmation_banner(page, e, ocg)
+            if areas:
+                ghosts = [c["old_points"] for c in e.get("changes", [])
+                          if c.get("old_points") and len(c["old_points"]) >= 2]
+                shape = page.new_shape()
+                if ghosts:
+                    # Removed line work, dashed blue, so the cloud is not empty.
+                    for pts in ghosts:
+                        shape.draw_polyline([_fz.Point(x, y) * der for x, y in pts])
+                    shape.finish(color=_GHOST, width=0.7, dashes="[3 2] 0", closePath=False, oc=ocg)
+                for area in areas:
+                    _cloud(shape, page, _inside(area["bbox"], pw, ph))
+                shape.finish(color=_RED, width=1.4, closePath=False, oc=ocg)
+                shape.commit(overlay=True)
+                for area in areas:
+                    x0, y0 = _inside(area["bbox"], pw, ph)[:2]
+                    label = area["label"]
+                    label_w = _fz.get_text_length(label, fontname="hebo", fontsize=11)
+                    ax = min(max(2.0, x0 - 2.0), max(2.0, pw - label_w - 4.0))
+                    ay = max(11.0, y0 - 11.0)
+                    page.insert_text(_fz.Point(ax, ay) * der, label, fontsize=11,
+                                     fontname="hebo", color=_RED, rotate=page.rotation, oc=ocg)
+                    if needs_confirm:
+                        tag = "[UNCONFIRMED PAIR]"
+                        tag_w = _fz.get_text_length(tag, fontname="hebo", fontsize=8)
+                        tx = ax + label_w + 4.0
+                        ty = ay
+                        if tx + tag_w > pw - 4.0:
+                            tx = max(2.0, min(ax, pw - tag_w - 4.0))
+                            ty = min(ph - 4.0, ay + 10.0)
+                        page.insert_text(_fz.Point(tx, ty) * der, tag, fontsize=8,
+                                         fontname="hebo", color=_WARN_TEXT, rotate=page.rotation, oc=ocg)
 
         lines = _listing_lines(result)
         width, height, margin = 612.0, 792.0, 40.0
         style = {"h1": (14, "hebo", 20.0), "h2": (10, "hebo", 15.0), "h3": (9, "hebo", 12.0),
-                 "body": (8, "helv", 10.0), "note": (7.5, "helv", 9.5)}
+                 "body": (8, "helv", 10.0), "note": (7.5, "helv", 9.5), "warn": (8.5, "hebo", 11.0)}
         pages: List[Any] = []
         y = height
-        wrap_chars = {"h1": 70, "h2": 100, "h3": 110, "body": 125, "note": 135}
+        wrap_chars = {"h1": 70, "h2": 100, "h3": 110, "body": 125, "note": 135, "warn": 110}
         for st, text in lines:
             size, font, lead = style[st]
             chunks = []
@@ -2075,7 +2262,7 @@ def write_review_pdf(new_path: str, result: Dict[str, Any], out_path: str,
                                      f"Revision compare listing {len(pages)}", fontsize=7,
                                      fontname="helv", color=(0.4, 0.4, 0.4))
                 y += lead
-                color = _RED if st in ("h3",) else (0, 0, 0)
+                color = _RED if st == "h3" else (_WARN_TEXT if st == "warn" else (0, 0, 0))
                 pages[-1].insert_text((margin, y), chunk, fontsize=size, fontname=font, color=color)
         atomic_write_bytes(out_path, doc.tobytes(garbage=1, deflate=True))
         return len(pages)

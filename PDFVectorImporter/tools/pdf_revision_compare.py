@@ -55,8 +55,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def _print_result(result: dict, quiet: bool) -> None:
     s = result["summary"]
+    confirm_n = int(s.get("sheets_needing_confirmation", 0) or 0)
+    confirm_suffix = f", {confirm_n} needing pairing confirmation" if confirm_n else ""
     print(f"{s['sheet_pairs']} sheet pairs, {s['sheets_changed']} changed, "
-          f"{s['change_areas']} change areas, {s['changes']} changes in {s['seconds']:.1f} s")
+          f"{s['change_areas']} change areas, {s['changes']} changes{confirm_suffix} in {s['seconds']:.1f} s")
     if s["by_kind"]:
         print("  " + ", ".join(f"{k} {v}" for k, v in s["by_kind"].items()))
     for w in result.get("warnings", []):
@@ -64,8 +66,9 @@ def _print_result(result: dict, quiet: bool) -> None:
     if quiet:
         return
     for e in result["pairs"]:
+        confirm_tag = " [CONFIRM PAIRING]" if e.get("needs_confirmation") else ""
         print(f"- sheet {e['sheet']}: old page {e['old_page'] or '-'} -> new page "
-              f"{e['new_page'] or '-'} ({e['paired_by']}) {e['status']}"
+              f"{e['new_page'] or '-'} ({e['paired_by']}) {e['status']}{confirm_tag}"
               + (f", {len(e.get('areas', []))} areas" if e.get("areas") else ""))
         if e.get("pair_note"):
             print(f"    note: {e['pair_note']}")

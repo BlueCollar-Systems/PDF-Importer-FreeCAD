@@ -74,9 +74,24 @@ def test_label_background_interrupts_an_earlier_polyline_and_preserves_direction
     assert len(strokes[1]["items"]) == 1
 
 
-def test_dashes_and_nonrectangular_background_leave_centerlines_intact():
-    _, changes = import_rows("[2 1] 0 d 0 50 m 100 50 l S " + MASK + LABEL)
-    assert not changes
+def test_dashes_resume_at_source_phase_after_an_opaque_cover():
+    rows, _ = import_rows("[7 3] 2 d 5 50 m 95 50 l S " + MASK + LABEL)
+    stroke = rows[0]
+    intervals = [(i[1].x, i[2].x) for i in stroke["items"]]
+    assert stroke["dashes"] == "[] 0"
+    assert intervals == [
+        (5, 10),
+        (13, 20),
+        (23, 30),
+        (33, 40),
+        (63, 70),
+        (73, 80),
+        (83, 90),
+        (93, 95),
+    ]
+
+
+def test_nonrectangular_background_leaves_centerlines_intact():
     _, changes = import_rows(HATCH + "40 30 m 60 70 l 40 70 l 60 30 l h f")
     assert not changes
 

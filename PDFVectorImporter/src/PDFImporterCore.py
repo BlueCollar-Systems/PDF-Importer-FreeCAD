@@ -13713,7 +13713,7 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
         except ImportError:
             from PDFVisibleStrokes import visible_strokes
         try:
-            drawings, occlusions = visible_strokes(page, drawings, fitz)
+            drawings, occlusions = visible_strokes(page, drawings, fitz, map_dashes=opts.map_dashes)
             n_drawings = len(drawings)
             if occlusions:
                 opts._report_extra.setdefault("source_stroke_occlusions", []).append(

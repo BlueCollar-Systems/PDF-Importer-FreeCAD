@@ -121,11 +121,60 @@ def _outside(poly, box):
     return parts
 
 
-def _label_segments(row, boxes, fitz):
+def _painted_dashes(row, visible, fitz):
+    """Intersect the surviving line intervals with the source dash cycle."""
+    # MuPDF returns dash lengths and phase already transformed to page units.
+    spec, separator, offset = row["dashes"].partition("]")
+    if not separator or not spec.startswith("["):
+        return row
+    try:
+        pattern = [float(value) for value in spec[1:].split()]
+        phase = float(offset)
+    except ValueError:
+        return row
+    if (
+        not pattern
+        or any(not math.isfinite(v) or v <= 0 for v in pattern)
+        or not math.isfinite(phase)
+    ):
+        return row
+    if len(pattern) % 2:
+        pattern *= 2
+    period = sum(pattern)
+    if not math.isfinite(period):
+        return row
+    phase %= period
+    start, end = row["items"][0][1:]
+    axis = 0 if start.y == end.y else 1
+    sign = 1 if end[axis] > start[axis] else -1
+    painted = []
+    for _, a, b in visible:
+        lo, hi = sign * (a[axis] - start[axis]), sign * (b[axis] - start[axis])
+        # A very fine dashed CAD wire stays compact in its native representation.
+        if (hi - lo) / period * len(pattern) + len(painted) > 8192:
+            return row
+        for cycle in range(
+            math.floor((lo + phase) / period), math.ceil((hi + phase) / period)
+        ):
+            pos = cycle * period - phase
+            for index, length in enumerate(pattern):
+                left, right = max(pos, lo), min(pos + length, hi)
+                if index % 2 == 0 and left < right:
+                    p, q = fitz.Point(start), fitz.Point(start)
+                    p[axis], q[axis] = (
+                        start[axis] + sign * left,
+                        start[axis] + sign * right,
+                    )
+                    painted.append(("l", p, q))
+                pos += length
+    return dict(row, items=painted, dashes="[] 0")
+
+
+def _covered_segments(row, boxes, fitz, map_dashes):
     """Keep straight CAD centerlines up to the edges of opaque label backgrounds."""
     if (
         row.get("closePath")
-        or row.get("dashes") != "[] 0"
+        or (row.get("dashes") != "[] 0" and len(row["items"]) != 1)
         or tuple(row.get("lineCap") or ()) != (0, 0, 0)
         or any(item[0] != "l" or len(item) != 3 for item in row["items"])
     ):
@@ -165,7 +214,11 @@ def _label_segments(row, boxes, fitz):
         for a, b in ranges:
             points = ((a, cross), (b, cross)) if axis == 0 else ((cross, a), (cross, b))
             visible.append((op, fitz.Point(*points[0]), fitz.Point(*points[1])))
-    return dict(row, items=visible) if changed else row
+    if not changed:
+        return row
+    if map_dashes and row["dashes"] != "[] 0":
+        return _painted_dashes(row, visible, fitz)
+    return dict(row, items=visible)
 
 
 def _fill_box(row):
@@ -197,7 +250,7 @@ def _fill_box(row):
     return _axis_rectangle(points)
 
 
-def visible_strokes(page, rows, fitz):
+def visible_strokes(page, rows, fitz, *, map_dashes=True):
     candidates = {
         r["seqno"]: box
         for r in rows
@@ -241,15 +294,13 @@ def visible_strokes(page, rows, fitz):
     # A sheared or anisotropic pen cannot be cut from the viewport's scalar
     # line width. Keep that CAD wire intact; clipped hatch faces already carry
     # the true transformed footprint from the source device.
-    ordinary = (
-        {
-            row["seqno"]
-            for row in rows
-            if row.get("type") == "s" and not row.get("bcs_clipped_stroke_polygon")
-        }
-        if labels
-        else set()
-    )
+    ordinary = {
+        row["seqno"]
+        for row in rows
+        if row.get("type") == "s"
+        and not row.get("bcs_clipped_stroke_polygon")
+        and (labels or row.get("dashes") != "[] 0")
+    }
     uniform = set()
     if ordinary:
         for seq, (a, b, c, d, _) in _source_pens(page, fitz, ordinary).items():
@@ -268,11 +319,12 @@ def visible_strokes(page, rows, fitz):
             continue
         bounds = _bounds(polygon) if polygon else tuple(row["rect"])
         nearby = set().union(*(grid.get(cell, ()) for cell in cells(bounds)))
+        dashed_line = row.get("dashes") != "[] 0" and len(row["items"]) == 1
         covers = sorted(
             seq
             for seq in nearby
             if seq > row["seqno"]
-            and (polygon or seq in labels)
+            and (polygon or dashed_line or seq in labels)
             and _overlap(bounds, candidates[seq])
         )
         if not covers:
@@ -290,7 +342,9 @@ def visible_strokes(page, rows, fitz):
             elif parts != [polygon]:
                 updated = dict(row, bcs_visible_pen_parts=parts)
         else:
-            updated = _label_segments(row, [candidates[seq] for seq in covers], fitz)
+            updated = _covered_segments(
+                row, [candidates[seq] for seq in covers], fitz, map_dashes
+            )
             if not updated["items"]:
                 updated = None
         if updated is not row:

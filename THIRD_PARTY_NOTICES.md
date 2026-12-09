@@ -27,8 +27,8 @@ For complete metadata in this package, see:
 ## fontTools
 
 - Project: fontTools 4.63.0
-- Bundled payloads: exact Windows cp310 and cp311 wheels under
-  `PDFVectorImporter/src/lib/cp310/` and `src/lib/cp311/`
+- Bundled payloads: exact Windows cp310, cp311, and cp313 wheels under
+  `PDFVectorImporter/src/lib/cp310/`, `src/lib/cp311/`, and `src/lib/cp313/`
 - License: MIT (preserve the license metadata shipped in each wheel)
 
 ## Auditing what is bundled

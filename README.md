@@ -113,14 +113,14 @@ Searching FreeCAD's Addon Manager will not find this importer yet (it is not lis
    - **Windows (FreeCAD 0.21):** `%APPDATA%\FreeCAD\Mod\`
    - **macOS:** `~/Library/Application Support/FreeCAD/Mod/`
    - **Linux:** `~/.local/share/FreeCAD/Mod/`
-3. Release ZIP/Setup installs bundle an offline runtime matrix under `PDFVectorImporter/src/lib`: shared PyMuPDF in `common/` and ABI-specific fontTools in `cp310/` and `cp311/`. A source checkout without that runtime: switch to the **PDF Vector Importer** workbench and it offers to install PyMuPDF and fontTools for the current FreeCAD user. (You can also run it any time from **PDF Vector Importer > Tools > Install / Update PDF Dependencies**.)
+3. Release ZIP/Setup installs bundle an offline runtime matrix under `PDFVectorImporter/src/lib`: shared PyMuPDF in `common/` and ABI-specific fontTools in `cp310/`, `cp311/`, and `cp313/`. A source checkout without that runtime: switch to the **PDF Vector Importer** workbench and it offers to install PyMuPDF and fontTools for the current FreeCAD user. (You can also run it any time from **PDF Vector Importer > Tools > Install / Update PDF Dependencies**.)
 4. Restart FreeCAD
 
 ## Building Release Artifacts
 
 ### Build Addon ZIP
 ```bash
-python build_release.py --python310 C:\path\to\python310.exe --python311 C:\path\to\python311.exe
+python build_release.py --python310 C:\path\to\python310.exe --python311 C:\path\to\python311.exe --python313 C:\path\to\python313.exe
 ```
 
 Release builds are fail-closed and must run from a Git checkout. Every
@@ -132,9 +132,9 @@ base64 JSON denylist before a local build; automation reads it from the
 `FREECAD_PRIVATE_RELEASE_DENYLIST_B64` repository secret and fails closed when
 it is absent or malformed. The ignored `PDFVectorImporter/src/lib`
 tree is deleted and rebuilt on every release build from the exact wheel hashes
-in `requirements-release-common.lock` and the `cp310`/`cp311` locks, so an
+in `requirements-release-common.lock` and the `cp310`/`cp311`/`cp313` locks, so an
 importable but stale local runtime cannot enter the ZIP. Supply exact Windows
-CPython 3.10 and 3.11 interpreters; the builder validates each before installing
+CPython 3.10, 3.11, and 3.13 interpreters; the builder validates each before installing
 its ABI-specific wheel. `--no-vendor-deps` intentionally
 refuses release creation because ignored runtime bytes are not commit-bound.
 
@@ -310,8 +310,8 @@ See **[COMPATIBILITY.md](COMPATIBILITY.md)** for the full matrix. Summary:
 | 1.1.x | 3.11 | 1.28.2 bundled offline | ✅ tested by hand on 1.1.4, with headless import and reopen checks |
 | 1.0.x | 3.11 | 1.28.2 bundled offline | ⚠️ Expected (not tested) |
 | 0.21.x | 3.10+ builds only | 1.28.2 bundled offline on 3.10 | ⚠️ Only builds that bundle Python 3.10+; the official 0.21 Windows installer (Python 3.8) is not supported yet |
-| 26.x (new calendar version numbers) | not checked | | ⚠️ not yet tested |
-| Any host using 3.12+ | 3.12+ | System/user install only | ⚠️ No bundled offline runtime |
+| 26.x (new calendar version numbers) | 3.13 | 1.28.2 bundled offline | ⚠️ offline runtime included; desktop import not yet tested |
+| Any host using 3.12 or 3.14+ | 3.12, 3.14+ | System/user install only | ⚠️ No bundled offline runtime |
 | 0.20 and earlier | 3.8–3.9 | | ❌ Not supported (needs Python 3.10+) |
 
 Evidence levels:
@@ -322,9 +322,9 @@ Evidence levels:
 ## Requirements
 
 - **FreeCAD** 1.0 or newer, or any FreeCAD build that bundles Python 3.10 or newer. Tested by hand on 1.1.4.
-- **Python** 3.10 or 3.11 for the bundled offline Windows runtime. Other source hosts may use compatible system/user packages.
-- **PyMuPDF** `1.28.2` in the release runtime’s shared `src/lib/common` tree. When Poppler/pdftocairo is absent, it also backs Glyphs/Geometry text rendering.
-- **fontTools** `4.63.0` in the exact `src/lib/cp310` or `src/lib/cp311` tree selected from FreeCAD’s embedded Python ABI. The incompatible sibling tree is never added to `sys.path`.
+- **Python** 3.10, 3.11, or 3.13 for the bundled offline Windows runtime. Other source hosts may use compatible system/user packages.
+- **PyMuPDF** `1.28.2` in the release runtime’s shared `src/lib/common` tree (one `cp310-abi3` wheel, loaded by 3.10, 3.11, and 3.13). When Poppler/pdftocairo is absent, it also backs Glyphs/Geometry text rendering.
+- **fontTools** `4.63.0` in the exact `src/lib/cp310`, `src/lib/cp311`, or `src/lib/cp313` tree selected from FreeCAD’s embedded Python ABI. The incompatible sibling tree is never added to `sys.path`.
 
 ## Known Limitations
 

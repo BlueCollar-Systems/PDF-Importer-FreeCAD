@@ -41,6 +41,9 @@ spec = importlib.util.spec_from_file_location(
     "bundled_runtime_paths", runtime_paths_file
 )
 module = importlib.util.module_from_spec(spec)
+# Python 3.13 dataclasses look the class module up in sys.modules while
+# the class body is still running. Register the module before executing it.
+sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 runtime = module.activate_bundled_runtime_if_available(
     addon,

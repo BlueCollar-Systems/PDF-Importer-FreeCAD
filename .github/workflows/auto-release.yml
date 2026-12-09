@@ -250,6 +250,21 @@ jobs:
           Copy-Item -LiteralPath $firstAttestation `
             -Destination (Join-Path 'dist' ($base + '.attestation.json'))
 
+      - name: Verify fresh per-user Windows install against canonical ZIP
+        if: steps.preflight.outputs.release == 'true'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $setup = Get-Item "dist/FreeCAD-PDF-Importer-Setup_v$version.exe"
+          $profileMod = Join-Path $env:APPDATA 'FreeCAD\v26-3\Mod'
+          $installed = Join-Path $profileMod 'PDFVectorImporter'
+          if (Test-Path -LiteralPath $installed) { throw 'Expected a fresh add-on profile.' }
+          New-Item -ItemType Directory -Force -Path $profileMod | Out-Null
+          $process = Start-Process -FilePath $setup.FullName -Wait -PassThru -WindowStyle Hidden -ArgumentList '/CURRENTUSER','/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES','/SP-'
+          if ($process.ExitCode -ne 0) { throw "Setup exited with code $($process.ExitCode)." }
+          python scripts/verify_installed_payload.py --zip "FreeCAD-PDF-Importer_v$version.zip" --installed "$installed" --installer "$($setup.FullName)" --receipt dist/installed-payload-verification.json
+
       - name: Smoke release zip dependency payload
         if: steps.preflight.outputs.release == 'true'
         run: python scripts/smoke_release_zip.py "FreeCAD-PDF-Importer_v*.zip" --python310 "$PYTHON310" --python311 "$PYTHON311" --python313 "$PYTHON313"
@@ -264,6 +279,7 @@ jobs:
             FreeCAD-PDF-Importer_v*.zip
             dist/FreeCAD-PDF-Importer-Setup_v*.exe
             dist/FreeCAD-PDF-Importer-Setup_v*.attestation.json
+            dist/installed-payload-verification.json
 
       - name: Create or verify exact tag and release
         if: steps.preflight.outputs.release == 'true' && github.event_name == 'workflow_dispatch' && inputs.publish_release == true
@@ -278,6 +294,10 @@ jobs:
           SETUP="dist/FreeCAD-PDF-Importer-Setup_v${{ steps.version.outputs.version }}.exe"
           ATTESTATION="dist/FreeCAD-PDF-Importer-Setup_v${{ steps.version.outputs.version }}.attestation.json"
           NOTES="Automated immutable release from main. Run $(basename "${SETUP}") for Windows setup, or extract ${ZIP} into the FreeCAD Mod folder. The attestation binds Setup.exe to the exact canonical ZIP and pinned compiler tree."
+
+          if [[ -f "docs/release-notes/$VERSION.md" ]]; then
+            NOTES="$(cat "docs/release-notes/$VERSION.md")"
+          fi
 
           if [[ -n "$TESTED_ASSET_SHA256" ]]; then
             actual_sha=$(sha256sum "$SETUP" | cut -d ' ' -f1)

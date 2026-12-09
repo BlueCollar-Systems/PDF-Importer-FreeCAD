@@ -1812,25 +1812,33 @@ def _merge_text_entity_info(
     return merged
 
 
+_UNPAINTED_TEXT_PROPERTIES = (
+    ("source_zero_ink_controls", "PDFSourceZeroInkControlsJSON"),
+    ("source_unpainted_text", "PDFSourceUnpaintedTextJSON"),
+)
+
+
 def _complete_verified_control_coverage(opts, extra, source_ids, source_count):
     """Recognize an entirely invisible roster without inventing text entities."""
-    records = extra.get("source_zero_ink_controls")
-    verified = getattr(opts, "_verified_source_zero_ink_controls", {})
     if (not source_ids or source_count != len(source_ids)
-            or extra.get("text_source_spans") != source_count
-            or not isinstance(records, list) or len(records) != source_count
-            or not isinstance(verified, dict) or set(verified) != source_ids):
+            or extra.get("text_source_spans") != source_count):
         return False
-    by_id = {}
-    for record in records:
-        if not isinstance(record, dict):
+    seen = set()
+    for key, _ in _UNPAINTED_TEXT_PROPERTIES:
+        records = extra.get(key, [])
+        verified = getattr(opts, "_verified_" + key, {})
+        if (not isinstance(verified, dict) or not isinstance(records, list)
+                or len(verified) != len(records)):
             return False
-        source_id = record.get("source_item_id")
-        if (not isinstance(source_id, str) or source_id in by_id
-                or source_id not in verified or record != verified[source_id]):
-            return False
-        by_id[source_id] = record
-    return set(by_id) == source_ids
+        for record in records:
+            if not isinstance(record, dict):
+                return False
+            source_id = record.get("source_item_id")
+            if (not isinstance(source_id, str) or source_id in seen
+                    or record != verified.get(source_id)):
+                return False
+            seen.add(source_id)
+    return seen == source_ids
 
 
 def write_import_report(
@@ -2337,12 +2345,12 @@ def write_import_report(
         and _complete_verified_control_coverage(
             opts, extra, reported_source_item_ids, reported_source_item_count)
         and all(record["pdf_sha256"] == report.input.get("sha256")
-                for record in extra["source_zero_ink_controls"])
+                for key, _ in _UNPAINTED_TEXT_PROPERTIES for record in extra.get(key, []))
     )
     if control_only_report:
         # The canonical source count remains intact. Only the generic missing
         # entity warning is inapplicable when every item has an unchanged,
-        # positively verified original-program no-ink receipt from this run.
+        # positively verified original-source no-ink receipt from this run.
         diagnostics = report.extra.get("diagnostics", {})
         diagnostics["signals"] = [signal for signal in diagnostics.get("signals", [])
                                   if signal != "source_text_seen_but_no_text_entities_created"]
@@ -3510,7 +3518,8 @@ def _apply_style(
                     proof = json.loads(getattr(obj, "PDFSourceFillBoundaryJSON", "{}"))
                     winding_fill = bool(getattr(obj, "PDFWindingRuleFillJSON", ""))
                     visual_fill = bool(getattr(obj, "PDFVisualFillJSON", ""))
-                    if winding_fill or visual_fill or proof.get("policy") in {
+                    clipped_stroke = getattr(obj, "PDFStrokeClipBoundsPt", None)
+                    if winding_fill or visual_fill or clipped_stroke or proof.get("policy") in {
                             "close_connected_pdf_fill", "retain_exact_closed_pdf_fill"}:
                         # This face boundary is fill only; any genuine source
                         # stroke is a separate styled object, including caps.
@@ -3519,6 +3528,7 @@ def _apply_style(
                         # fill's polygon edges are never a stroke.
                         display_kind = ("winding-rule fill" if winding_fill
                                         else "polygonal winding fill" if visual_fill
+                                        else "clipped stroke" if clipped_stroke
                                         else "implicit fill" if proof["policy"] == "close_connected_pdf_fill"
                                         else "fill-only")
                         try:
@@ -11371,6 +11381,11 @@ def _deliver_text_item_svg(
             result_summary,
         )
 
+    # A later failed native item rolls back every object created since its
+    # baseline. A verified glyph or geometry object belongs to this completed
+    # item and must already be in that baseline when the next item starts.
+    for host_obj in delivered_objects:
+        _remember_native_text_object(opts, host_obj)
     return copy.deepcopy(attempt)
 
 
@@ -11466,24 +11481,34 @@ def _render_canonical_text_items(
         run_report_extra.get("text_source_spans", 0) or 0
     ) + len(items)
 
+    from PDFUnpaintedText import original_unpainted_text_records
+    unpainted = original_unpainted_text_records(page, items)
     control_omissions = {}
     if any(item["text"] and all(ord(char) < 32 for char in item["text"]) for item in items):
         from PDFEmbeddedFonts import original_control_omission_records
         if _pdf_file_sha256(pdf_path) != pdf_sha256:
             raise ValueError("original PDF changed before control-ink verification")
         control_omissions = original_control_omission_records(page, items)
-        if control_omissions:
-            encoded = json.dumps(list(control_omissions.values()), sort_keys=True,
-                                 separators=(",", ":"), allow_nan=False)
-            property_name = "PDFSourceZeroInkControlsJSON"
-            if property_name not in parent_group.PropertiesList:
-                parent_group.addProperty("App::PropertyString", property_name, "PDF Source")
-            setattr(parent_group, property_name, encoded)
-            if getattr(parent_group, property_name) != encoded:
-                raise ValueError("host did not preserve original control-ink proof")
-            if _pdf_file_sha256(pdf_path) != pdf_sha256:
-                raise ValueError("original PDF changed during control-ink verification")
-            run_report_extra.setdefault("source_zero_ink_controls", []).extend(json.loads(encoded))
+        for source_id in control_omissions:
+            unpainted.pop(source_id, None)
+    proof_groups = {"source_zero_ink_controls": control_omissions, "source_unpainted_text": unpainted}
+    omitted_ids = control_omissions.keys() | unpainted.keys()
+    visible_items = [item for item in items if item["source_item_id"] not in omitted_ids]
+    if omitted_ids and _pdf_file_sha256(pdf_path) != pdf_sha256:
+        raise ValueError("original PDF changed during text-paint verification")
+    persisted = {}
+    for key, property_name in _UNPAINTED_TEXT_PROPERTIES:
+        if not proof_groups[key]:
+            continue
+        encoded = json.dumps(list(proof_groups[key].values()), sort_keys=True,
+                             separators=(",", ":"), allow_nan=False)
+        if property_name not in parent_group.PropertiesList:
+            parent_group.addProperty("App::PropertyString", property_name, "PDF Source")
+        setattr(parent_group, property_name, encoded)
+        if getattr(parent_group, property_name) != encoded:
+            raise ValueError("host did not preserve original text-paint proof")
+        run_report_extra.setdefault(key, []).extend(json.loads(encoded))
+        persisted[key] = (property_name, encoded)
 
     font_stage_complete = False
     bound_page_fonts = None
@@ -11500,14 +11525,7 @@ def _render_canonical_text_items(
                 "bbox": item["bbox"],
                 "text": item["text"],
             }
-            # The assignment manifest describes visible SVG ink. Keep proven
-            # zero-ink controls in the canonical roster and persisted proof,
-            # but exclude them before numbering this visible-only manifest.
-            # Unproved controls remain subject to the strict assignment gate.
-            for source_order, item in enumerate(
-                item for item in items
-                if item["source_item_id"] not in control_omissions
-            )
+            for source_order, item in enumerate(visible_items)
         ]
     }
 
@@ -11570,7 +11588,7 @@ def _render_canonical_text_items(
             from PDFEmbeddedFonts import stage_bound_page_fonts
             bound_page_fonts = page_text_setup(
                 "original_character_font_programs", item, attempted,
-                lambda: stage_bound_page_fonts(page, items, _shapestring_font_cache_dir()),
+                lambda: stage_bound_page_fonts(page, visible_items, _shapestring_font_cache_dir()),
             )
         source_arguments = ({"raw_source_dict": source_3d_character_dict}
                             if source_3d_character_dict is not None else {})
@@ -11670,7 +11688,7 @@ def _render_canonical_text_items(
     timed_progress = requested == "3d_text"
     last_progress_at = time.monotonic()
     for item_index, item in enumerate(items):
-        if item["source_item_id"] in control_omissions:
+        if item["source_item_id"] in omitted_ids:
             # Preserve the complete roster without claiming a native object or
             # a different text mode for a positively proven invisible control.
             delivered_source_ids.append(item["source_item_id"])
@@ -11747,15 +11765,16 @@ def _render_canonical_text_items(
             total_units=total_units,
         )
 
-    if control_omissions:
-        if (parent_group.PDFSourceZeroInkControlsJSON != encoded
-                or _pdf_file_sha256(pdf_path) != pdf_sha256):
-            raise ValueError("original control-ink evidence changed during text delivery")
+    if persisted and _pdf_file_sha256(pdf_path) != pdf_sha256:
+        raise ValueError("original PDF changed during text delivery")
+    for key, (property_name, encoded) in persisted.items():
+        if getattr(parent_group, property_name) != encoded:
+            raise ValueError("original text-paint evidence changed during text delivery")
         # Keep a separate immutable-by-report copy only after native metadata
         # and the original PDF have both survived the complete page delivery.
-        verified_controls = dict(getattr(opts, "_verified_source_zero_ink_controls", {}) or {})
-        verified_controls.update({record["source_item_id"]: record for record in json.loads(encoded)})
-        opts._verified_source_zero_ink_controls = verified_controls
+        verified = getattr(opts, "_verified_" + key, {})
+        verified.update({record["source_item_id"]: record for record in json.loads(encoded)})
+        setattr(opts, "_verified_" + key, verified)
     unique_final_types = sorted(set(final_types))
     return {
         # "mixed" means two or more representations were delivered. A page on
@@ -13194,6 +13213,44 @@ def _compound_clip_fill_shape(path_group, page_h, opts, scale):
     return shape
 
 
+def _add_clipped_stroke(row, fc_doc, parent, opts, page_num, page_h, scale, color):
+    """Use the clipped pen outline, including ink where the centerline misses a corner."""
+    points = [_to_fc(p, page_h, opts, scale) for p in row["bcs_clipped_stroke_polygon"]]
+    obj = wire = None
+    degraded = None
+    try:
+        wire = Part.makePolygon(points + points[:1])
+        try:
+            shape = Part.Face(wire)
+            if not shape.isValid() or shape.Area <= 0:
+                raise ValueError("clipped stroke did not form a valid face")
+            if shape.normalAt(0, 0).z < 0:
+                shape.reverse()
+        except (RuntimeError, ValueError, TypeError) as exc:
+            shape, degraded = wire, exc
+        obj = fc_doc.addObject("Part::Feature", "ClippedStroke")
+        obj.Shape = shape
+        obj.addProperty("App::PropertyInteger", "PDFSourceStrokeSeqno", "PDF Source")
+        obj.PDFSourceStrokeSeqno = row["seqno"]
+        obj.addProperty("App::PropertyFloatList", "PDFStrokeClipBoundsPt", "PDF Source")
+        obj.PDFStrokeClipBoundsPt = list(row["bcs_stroke_clip_box"])
+        _apply_style(obj, color if degraded else None, None if degraded else color, None, None, opts)
+        if parent is not fc_doc:
+            parent.addObject(obj)
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        if obj is not None:
+            fc_doc.removeObject(obj.Name)
+        obj, degraded = None, exc
+    if degraded is not None:
+        _record_degraded_geometry_item(opts, {
+            "page_number": int(page_num), "source_paint_order": row["seqno"],
+            "kind": "clipped stroke", "reason": _geometry_failure_reason(degraded),
+            "delivered": "outline" if obj is not None else "skipped",
+            "created_entity_ids": [obj.Name] if obj is not None else [], "parts_failed": 1,
+        })
+    return int(obj is not None)
+
+
 def _page_visual_inventory(page, import_mode: str):
     """Read vector/image inventory only when the requested strategy needs it."""
     if str(import_mode or "").strip().lower() == "raster":
@@ -13202,7 +13259,14 @@ def _page_visual_inventory(page, import_mode: str):
         # A clipped fill the resolver cannot prove is left out on its own and
         # recorded on the returned rows (clip_fill_issues); it never raises, so
         # one mask can no longer empty this inventory or abort the document.
-        drawings = get_clip_aware_drawings(page)
+        if fitz is not None and isinstance(page, fitz.Page):
+            try:
+                from .PDFClippedStrokes import page_drawings
+            except ImportError:
+                from PDFClippedStrokes import page_drawings
+            drawings = page_drawings(page, fitz, _warn)
+        else:
+            drawings = get_clip_aware_drawings(page)
     except Exception as exc:
         _warn(f"get_drawings() failed: {exc}")
         drawings = []
@@ -13978,6 +14042,11 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
         # Bounds cannot distinguish background paint from a border, diagonal,
         # or large filled feature. Preserve every visible source drawing here.
         parent = _parent_for(stroke_rgb or fill_rgb, layer_name)
+
+        if "bcs_clipped_stroke_polygon" in path_group:
+            obj_count += _add_clipped_stroke(
+                path_group, fc_doc, parent, opts, page_num, page_h, scale, stroke_rgb)
+            continue
 
         if opts.assign_linewidth:
             # A near-zero centerline with round caps is still a full-size ink
@@ -14838,6 +14907,10 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                     continue
                 stroke = path_group.get("color") or path_group.get("stroke")
                 stroke_rgb = _composite_alpha(_optional_color(stroke), path_group.get("stroke_opacity"))
+                if "bcs_clipped_stroke_polygon" in path_group:
+                    obj_count += _add_clipped_stroke(
+                        path_group, fc_doc, hatch_group, opts, page_num, page_h, scale, stroke_rgb)
+                    continue
                 current_pt = None
                 sub_edges = []
                 for item in items:
@@ -14858,13 +14931,13 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                         pt = data[0] if data else None
                         if pt and hasattr(pt, 'x'):
                             current_pt = _to_fc((pt.x, pt.y), page_h, opts, scale)
-                    elif kind == "l" and current_pt is not None:
+                    elif kind == "l":
                         if len(data) >= 2 and _is_point(data[0]) and _is_point(data[1]):
                             p_start = _to_fc((_xy(data[0])), page_h, opts, scale)
                             p_end = _to_fc((_xy(data[1])), page_h, opts, scale)
                         else:
                             pt = data[0] if data else None
-                            if pt and hasattr(pt, 'x'):
+                            if current_pt is not None and pt and hasattr(pt, 'x'):
                                 p_start = current_pt
                                 p_end = _to_fc((pt.x, pt.y), page_h, opts, scale)
                             else:
@@ -15099,6 +15172,8 @@ def _reset_import_run_state(opts: ImportOptions) -> None:
     opts._shapestring_font_paths = {}
     opts._shapestring_font_staging_sessions = []
     opts._report_extra = {}
+    opts._verified_source_zero_ink_controls = {}
+    opts._verified_source_unpainted_text = {}
     opts._model3d_solids = 0
     opts._model3d_semantic_objects = 0
     opts._geometry_style_app_objects = 0
@@ -15141,6 +15216,8 @@ _PAGE_RESULT_TELEMETRY_FIELDS = (
     "_shapestring_font_paths",
     "_shapestring_font_staging_sessions",
     "_report_extra",
+    "_verified_source_zero_ink_controls",
+    "_verified_source_unpainted_text",
     "_model3d_solids",
     "_geometry_style_app_objects",
     "_geometry_style_view_objects",

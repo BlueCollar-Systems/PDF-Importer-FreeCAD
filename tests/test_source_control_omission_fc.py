@@ -1,4 +1,4 @@
-"""Zero-ink controls retain source semantics without fictitious native objects."""
+"""Unpainted PDF text retains source semantics without fictitious native objects."""
 import json
 from pathlib import Path
 import sys
@@ -13,6 +13,7 @@ for path in (ROOT / "PDFVectorImporter", ROOT / "PDFVectorImporter" / "src"):
 import PDFEmbeddedFonts as fonts  # noqa: E402
 import PDFImporterCore as core  # noqa: E402
 import PDFSvgTextRenderer as svg_renderer  # noqa: E402
+from PDFUnpaintedText import original_unpainted_text_records  # noqa: E402
 
 
 def control_pdf(path):
@@ -21,6 +22,92 @@ def control_pdf(path):
         page.insert_text((30, 60), "X", fontname="cour", fontsize=11)
         pdf.update_stream(page.get_contents()[-1], b"BT /cour 11 Tf 30 60 Td <0a> Tj ET")
         pdf.save(path)
+
+
+def same_text_pdf(path, paint_modes):
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=160, height=120)
+        for mode in paint_modes:
+            page.insert_text((30, 60), "AB 42", fontname="cour", fontsize=11, render_mode=mode)
+        pdf.save(path)
+
+
+@pytest.mark.parametrize("mode", ["text", "labels", "3d_text", "glyphs", "geometry", "raster"])
+def test_ignored_pdf_text_is_preserved_without_a_visible_object(tmp_path, monkeypatch, mode):
+    path = tmp_path / "hidden.pdf"
+    same_text_pdf(path, [3])
+    monkeypatch.setattr(core, "_run_text_item_fallback_ladder",
+                        lambda *args: pytest.fail("unpainted glyphs reached visible delivery"))
+    result, opts, group = render(path, monkeypatch, mode)
+    assert result["source_item_count"] == 1 and result["count"] == result["host_entity_count"] == 0
+    persisted = json.loads(group.PDFSourceUnpaintedTextJSON)
+    assert persisted == opts._report_extra["source_unpainted_text"]
+    assert persisted == [opts._verified_source_unpainted_text[result["source_item_ids"][0]]]
+    record = persisted[0]
+    assert record["source_text"] == "AB 42" and record["requested_type"] == mode
+    assert record["pdf_sha256"] == core._pdf_file_sha256(str(path))
+    assert record["source_origin"] == [30, 60] and record["source_glyph_count"] == 5
+    assert len(record["ignore_text_seqnos"]) == 1
+    assert record["created_entity_ids"] == [] and record["final_type"] is None
+    assert "source_zero_ink_controls" not in opts._report_extra
+    opts._report_extra["actual_text_entity_types"] = result
+    report_path = tmp_path / "report.json"
+    core.write_import_report(pdf_path=str(path), output_path=str(report_path), opts=opts,
+                             pages_imported=1, total_pages=1, text_count=0)
+    extra = json.loads(report_path.read_text(encoding="utf-8"))["extra"]
+    assert extra["source_unpainted_text"] == persisted
+    assert "source_text_seen_but_no_text_entities_created" not in extra["diagnostics"]["signals"]
+
+
+@pytest.mark.parametrize("paint_order", [[0, 3], [3, 0], [3, 0, 3]])
+def test_same_painted_text_at_identical_origin_keeps_its_visible_assignment(tmp_path, monkeypatch, paint_order):
+    path = tmp_path / "coincident.pdf"
+    same_text_pdf(path, paint_order)
+    manifest, result, opts, group = capture_svg_manifest(path, monkeypatch, "glyphs")
+    records = json.loads(group.PDFSourceUnpaintedTextJSON)
+    assert result["source_item_count"] == len(paint_order) and result["host_entity_count"] == 1
+    visible_id = result["source_item_ids"][paint_order.index(0)]
+    assert [(s["source_order"], s["source_item_id"], s["text"]) for s in manifest] == [(0, visible_id, "AB 42")]
+    assert {r["source_item_id"] for r in records} == set(result["source_item_ids"]) - {visible_id}
+    assert len({tuple(r["ignore_text_seqnos"]) for r in records}) == paint_order.count(3)
+
+
+@pytest.mark.parametrize("mutate", ["paint_log", "char_origin", "partial_span", "visible_flags",
+                                    "changed_text", "unavailable_seqno"])
+def test_hidden_text_requires_complete_independent_paint_and_layout_evidence(tmp_path, mutate):
+    path = tmp_path / "unbound.pdf"
+    same_text_pdf(path, [3])
+    with fitz.open(path) as pdf:
+        page = pdf[0]
+        items = list(core._iter_text_source_items(page.get_text("dict"), 1, "a" * 64, "text"))
+        raw, traces, log = page.get_text("rawdict"), page.get_texttrace(), page.get_bboxlog()
+    if mutate == "paint_log":
+        log[traces[0]["seqno"]] = ("fill-text", log[traces[0]["seqno"]][1])
+    elif mutate == "char_origin":
+        raw["blocks"][0]["lines"][0]["spans"][0]["chars"][0]["origin"] = (31, 60)
+    elif mutate == "partial_span":
+        traces[0]["chars"] = traces[0]["chars"][:-1]
+    elif mutate == "visible_flags":
+        items[0]["span"]["char_flags"] = 16
+    elif mutate == "changed_text":
+        items[0]["text"] = "AB 24"
+    else:
+        del traces[0]["seqno"]
+    proxy = SimpleNamespace(get_text=lambda kind: raw, get_texttrace=lambda: traces, get_bboxlog=lambda: log)
+    assert original_unpainted_text_records(proxy, items) == {}
+
+
+def test_unpainted_proof_follows_import_reset_and_page_rollback():
+    opts = core.ImportOptions()
+    core._reset_import_run_state(opts)
+    before = core._snapshot_page_result_telemetry(opts)
+    for key, _ in core._UNPAINTED_TEXT_PROPERTIES:
+        getattr(opts, "_verified_" + key)["source-id"] = {"proof": "discarded page"}
+    core._restore_page_result_telemetry(opts, before)
+    assert opts._verified_source_unpainted_text == opts._verified_source_zero_ink_controls == {}
+    opts._verified_source_unpainted_text["other-source-id"] = {}
+    core._reset_import_run_state(opts)
+    assert opts._verified_source_unpainted_text == {}
 
 
 def render(path, monkeypatch, mode="text"):

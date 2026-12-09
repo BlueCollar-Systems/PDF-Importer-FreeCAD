@@ -14004,6 +14004,22 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             # No clipping proof: preserve the ordinary source centerline only.
             stroke_footprints = {}
 
+    try:
+        from .PDFCurvePenDisplay import IncompletePenRollback, blended_outlines, add_display as add_curve_pen
+        from .PDFNonTextComposite import display_top
+    except ImportError:
+        from PDFCurvePenDisplay import IncompletePenRollback, blended_outlines, add_display as add_curve_pen
+        from PDFNonTextComposite import display_top
+    curve_pens = {}
+    if (not placed_full_page_raster_background and opts.assign_linewidth and opts.hatch_to_faces
+            and opts.hatch_mode == "import" and opts.import_text and opts.text_mode != "none"
+            and not opts.ignore_images and opts.model3d_mode == "off"
+            and fitz is not None and isinstance(page, fitz.Page)):
+        try:
+            curve_pens = {seq: [] for seq in sorted(blended_outlines(page, drawings))}
+        except (RuntimeError, AttributeError, KeyError, ValueError, TypeError) as exc:
+            _warn(f"Could not inspect blended curve outlines on page {page_num}: {exc}")
+
     for pg_idx, path_group in enumerate(drawings):
         # Throttled progress updates — every 500 on heavy pages, 100 otherwise.
         # Each processEvents() call allocates Qt timers; doing it 19k× is
@@ -14696,6 +14712,8 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                         item_degrade, kind, exc, edges, is_closed, parent,
                         stroke_rgb, fill_rgb, width, dashes)
                 else:
+                    if path_group.get("seqno") in curve_pens:
+                        curve_pens[path_group["seqno"]].extend(owned)
                     if winding_receipt is not None:
                         _record_winding_rule_fill(opts, page_num, path_group, obj, winding_receipt)
                     if visual_receipt is not None:
@@ -15107,6 +15125,30 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             objects=[obj for obj in fc_doc.Objects if obj.Name not in page_existing_object_names],
             mapper=lambda point: _to_fc(point, page_h, opts, scale), source_sha=source_sha)
 
+    if curve_pens:
+        page_objects = [o for o in fc_doc.Objects if o.Name not in page_existing_object_names]
+        top = display_top(page_objects) + 0.1
+        log = page.get_bboxlog()
+        for seq, source_objects in curve_pens.items():
+            try:
+                entry = add_curve_pen(
+                    page, fitz, seq, log, source_objects, doc=fc_doc,
+                    mapper=lambda point: _to_fc(point, page_h, opts, scale),
+                    asset_dir=_raster_asset_dir(), save_pixmap=_save_pixmap_atomic,
+                    source_sha=source_sha, offset=top,
+                    budget=64_000_000-getattr(opts, "_curve_pen_pixels", 0))
+            except IncompletePenRollback:
+                raise
+            except Exception as exc:
+                _record_degraded_picture_item(opts, dict(
+                    page_number=int(page_num), kind="curve_pen_display", source_paint_order=seq+1,
+                    delivered="skipped", editable_geometry_kept=bool(source_objects), reason=str(exc)))
+                continue
+            proof = entry["source_proof"]
+            opts._curve_pen_pixels = getattr(opts, "_curve_pen_pixels", 0) + proof["width"]*proof["height"]
+            opts._final_source_paint_displays = list(getattr(opts, "_final_source_paint_displays", []) or []) + [entry]
+            obj_count += 1
+
     if not placed_full_page_raster_background:
         try:
             from .PDFPaperDisplay import create_paper
@@ -15195,6 +15237,7 @@ def _reset_import_run_state(opts: ImportOptions) -> None:
     opts._report_extra = {}
     opts._verified_source_zero_ink_controls = {}
     opts._verified_source_unpainted_text = {}
+    opts._curve_pen_pixels = 0
     opts._model3d_solids = 0
     opts._model3d_semantic_objects = 0
     opts._geometry_style_app_objects = 0
@@ -15240,6 +15283,7 @@ _PAGE_RESULT_TELEMETRY_FIELDS = (
     "_verified_source_zero_ink_controls",
     "_verified_source_unpainted_text",
     "_model3d_solids",
+    "_curve_pen_pixels",
     "_geometry_style_app_objects",
     "_geometry_style_view_objects",
     "_scale_cached_pages",

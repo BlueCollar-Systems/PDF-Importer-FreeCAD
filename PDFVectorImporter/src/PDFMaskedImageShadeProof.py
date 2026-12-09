@@ -25,7 +25,12 @@ def _filtered_device(api, target, selected):
                 elif name in _UNSUPPORTED:
                     self.unsupported = True
                     return 0 if name == "begin_tile" else None
-                getattr(api, "ll_fz_" + name)(target.m_internal, *args)
+                if name == "fill_text":
+                    # The Python convenience wrapper takes a sequence of colour
+                    # values. A native device callback already has the C pointer.
+                    api._mupdf.ll_fz_fill_text(target.m_internal, *args)
+                else:
+                    getattr(api, "ll_fz_" + name)(target.m_internal, *args)
             except (AttributeError, TypeError, RuntimeError, ValueError):
                 # Exceptions cannot safely escape a MuPDF device callback.
                 self.unsupported = True
@@ -99,6 +104,22 @@ def _render(page, fitz, image, selected, log):
     if selected is not None and (device.unsupported or device.events != [kind for kind, _ in log]):
         return None
     return pixmap
+
+
+def selected_display_list(page, fitz, selected, log):
+    """Filter source events, then use the same colour pipeline as Page.get_pixmap."""
+    api = fitz.mupdf
+    bounds = api.FzRect(*page.rect)
+    result = api.FzDisplayList(bounds)
+    target = api.fz_new_list_device(result)
+    device = _filtered_device(api, target, selected)
+    try:
+        api.fz_run_page(page.this, device, api.FzMatrix(), api.FzCookie())
+    finally:
+        api.fz_close_device(target)
+    if device.unsupported or device.events != [kind for kind, _ in log]:
+        raise ValueError("Source paint replay could not verify stroke ownership")
+    return fitz.DisplayList(result)
 
 
 def isolated_later_shading(page, fitz, image, inventory, lattice_bounds, width, height):

@@ -134,8 +134,8 @@ def test_hiding_pdf_markups_group_hides_only_markup_objects(host, measured):
     document, _opts, page_group = import_marked(MarkedPage, layer_mode="auto")
     (markup_group,) = markup_groups(document)
 
-    # Give every object in the page tree a visibility flag (mirroring FreeCAD's
-    # App/ViewObject Visibility) and hide only PDF MARKUPS.
+    # Give every object in the page tree a visibility flag and toggle ONLY
+    # PDF MARKUPS itself (never iterating descendants).
     def walk(obj):
         yield obj
         for child in getattr(obj, "Group", ()) or ():
@@ -144,12 +144,7 @@ def test_hiding_pdf_markups_group_hides_only_markup_objects(host, measured):
     for obj in walk(page_group):
         obj.Visibility = True
 
-    def hide_group(grp):
-        grp.Visibility = False
-        for child in getattr(grp, "Group", ()) or ():
-            hide_group(child)
-
-    hide_group(markup_group)
+    markup_group.Visibility = False
 
     def visible_stroke_xs(obj):
         if not getattr(obj, "Visibility", True):
@@ -169,7 +164,7 @@ def test_hiding_pdf_markups_group_hides_only_markup_objects(host, measured):
                 found.append(item[1][0].x)
         return found
 
-    # Hiding PDF MARKUPS hides the markup stroke (165) and leaves base stroke (150) visible.
+    # Hiding ONLY PDF MARKUPS hides the markup stroke (165) and leaves base stroke (150) visible.
     assert visible_stroke_xs(page_group) == [150]
     assert visible_stroke_xs(markup_group) == []
 
@@ -177,7 +172,7 @@ def test_hiding_pdf_markups_group_hides_only_markup_objects(host, measured):
 def test_mixed_fraction_text_routes_stamp_slash_to_markups_and_base_digits_to_text(host, monkeypatch):
     # FreeCAD canonical text path: digits "7" and "16" on base drawing, "/" on
     # markup Stamp. Each span routes strictly to its owning group so hiding
-    # PDF MARKUPS removes "/" and restores the exact base digits.
+    # ONLY PDF MARKUPS removes "/" and restores the exact base digits.
     page_group = fixture.HostObject("PDF_Page_1", "App::DocumentObjectGroup")
     text_group = fixture.HostObject("Text", "App::DocumentObjectGroup")
     markup_group = fixture.HostObject("PDF_MARKUPS", "App::DocumentObjectGroup")
@@ -218,7 +213,6 @@ def test_mixed_fraction_text_routes_stamp_slash_to_markups_and_base_digits_to_te
     delivered_to = {}
 
     def fake_deliver(item, _requested, deliverers, _opts):
-        # Inspect delivery_group closure captured by deliverers["text"].
         target = deliverers["text"].__closure__
         group = next(
             cell.cell_contents
@@ -259,10 +253,8 @@ def test_mixed_fraction_text_routes_stamp_slash_to_markups_and_base_digits_to_te
     )
     assert info["markup_source_item_count"] == 1
     assert delivered_to == {"7": "Text", "16": "Text", "/": markups.MARKUP_LAYER}
-    # Hiding PDF MARKUPS hides "/" while leaving "7" and "16" visible under Text.
+    # Toggle ONLY PDF MARKUPS itself; "/" disappears while "7" and "16" remain visible.
     markup_group.Visibility = False
-    for child in markup_group.Group:
-        child.Visibility = False
     visible_texts = sorted(
         child.PDFSourceText
         for grp in page_group.Group
@@ -271,3 +263,102 @@ def test_mixed_fraction_text_routes_stamp_slash_to_markups_and_base_digits_to_te
         if getattr(child, "Visibility", True)
     )
     assert visible_texts == ["16", "7"]
+
+
+def test_dense_base_images_and_stamp_image_stay_on_separate_planes(host, tmp_path, monkeypatch):
+    # A dense base-image page plus a Stamp image must NOT merge the stamp image
+    # into the base Images composite plane: base Images keeps only the base
+    # images and PDF MARKUPS owns the stamp image independently.
+    import pymupdf
+
+    pdf_path = tmp_path / "D042_dense_stamp.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=200)
+    blue = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 16, 16), False)
+    blue.set_rect(blue.irect, (0, 0, 255))
+    for rect in (
+        pymupdf.Rect(10, 10, 40, 40),
+        pymupdf.Rect(50, 10, 80, 40),
+        pymupdf.Rect(90, 10, 120, 40),
+    ):
+        page.insert_image(rect, pixmap=blue)
+
+    red = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 16, 16), False)
+    red.set_rect(red.irect, (255, 0, 0))
+    annot = page.add_stamp_annot(pymupdf.Rect(120, 120, 180, 180), stamp=0)
+    img_xref = doc.get_new_xref()
+    doc.update_object(
+        img_xref,
+        "<< /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 >>",
+    )
+    doc.update_stream(img_xref, red.samples, compress=False)
+    xobj = doc.get_new_xref()
+    doc.update_object(
+        xobj,
+        f"<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 60 60] "
+        f"/Resources << /XObject << /Im1 {img_xref} 0 R >> >> >>",
+    )
+    doc.update_stream(xobj, b"q 60 0 0 60 0 0 cm /Im1 Do Q\n")
+    doc.xref_set_key(annot.xref, "AP", f"<< /N {xobj} 0 R >>")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    monkeypatch.setattr(core, "DENSE_EMBEDDED_IMAGE_INSTANCE_THRESHOLD", 2)
+    monkeypatch.setattr(core, "_raster_asset_dir", lambda: tmp_path / "assets")
+    monkeypatch.setattr(core, "Placement", lambda base, rot=None: SimpleNamespace(Base=base, Rotation=rot))
+    monkeypatch.setattr(core, "Rotation", lambda *args: args)
+    monkeypatch.setattr(core, "_v", lambda x, y, z=0.0: SimpleNamespace(x=x, y=y, z=z))
+
+    page_group = fixture.HostObject("PDF_Page_1", "App::DocumentObjectGroup")
+    markup_group = fixture.HostObject("PDF_MARKUPS", "App::DocumentObjectGroup")
+    markup_group.Label = markups.MARKUP_LAYER
+    page_group.addObject(markup_group)
+    document = fixture.Document()
+    opts = fixture.options(layer_mode="auto", ignore_images=False)
+
+    pdf_doc = pymupdf.open(str(pdf_path))
+    try:
+        placed = core._import_embedded_images_as_planes(
+            pdf_doc,
+            pdf_doc[0],
+            1,
+            float(pdf_doc[0].rect.height),
+            opts,
+            1.0,
+            page_group,
+            document,
+            markup_parent=lambda: markup_group,
+        )
+    finally:
+        pdf_doc.close()
+
+    assert placed == 2  # 1 dense base composite + 1 separate stamp image plane
+    assert opts._markup_pictures == {"found": 1, "placed": 1}
+    images_groups = [g for g in page_group.Group if g is not markup_group]
+    assert len(images_groups) == 1
+    (base_plane,) = images_groups[0].Group
+    (stamp_plane,) = markup_group.Group
+    assert base_plane.PDFEmbeddedImageInstanceCount == 3
+    assert base_plane.PDFEmbeddedImageDelivery == "dense_images_only_composite_v1"
+
+    # Pixel proof: the base dense composite contains the blue base images and is
+    # completely transparent at the stamp's coordinates; the stamp plane holds red.
+    base_pix = pymupdf.Pixmap(base_plane.ImageFile)
+    scale_x = base_pix.width / 200.0
+    scale_y = base_pix.height / 200.0
+    assert base_pix.pixel(int(25 * scale_x), int(25 * scale_y))[:3] == (0, 0, 255)
+    assert base_pix.pixel(int(150 * scale_x), int(150 * scale_y))[3] == 0
+    stamp_pix = pymupdf.Pixmap(stamp_plane.ImageFile)
+    assert stamp_pix.pixel(stamp_pix.width // 2, stamp_pix.height // 2)[:3] == (255, 0, 0)
+
+    # Toggling ONLY PDF MARKUPS hides the stamp plane while leaving the base composite visible.
+    markup_group.Visibility = False
+    visible_planes = [
+        child.Name
+        for grp in page_group.Group
+        if getattr(grp, "Visibility", True)
+        for child in grp.Group
+        if getattr(child, "Visibility", True)
+    ]
+    assert visible_planes == [base_plane.Name]

@@ -12220,16 +12220,32 @@ def _adaptive_patch_dpi(page, opts: ImportOptions, clip) -> int:
     return dpi
 
 
-def _images_only_page_copy(pdf_doc, page):
+def _images_only_page_copy(pdf_doc, page, *, mode: str = "all"):
     """Return (tmp_doc, tmp_page): a single-page copy holding ONLY image content.
 
     Text and vector line-art are redacted out of the copy so per-image patch
     renders never duplicate content that hybrid mode delivers natively
     (R-C dedupe). The caller must close tmp_doc.
+
+    ``mode`` controls markup annotation separation:
+    - ``"all"``: keep all images (default when a page has no markup images).
+    - ``"base_only"``: strip markup annotations so only base/non-markup images render.
+    - ``"markups_only"``: drop page Contents and non-markup annotations so only
+      markup annotation images render.
     """
     tmp_doc = fitz.open()
     tmp_doc.insert_pdf(pdf_doc, from_page=page.number, to_page=page.number)
     tmp_page = tmp_doc[0]
+    if mode in ("base_only", "markups_only"):
+        for annot in list(tmp_page.annots() or ()):
+            subtype = _markups._subtype(tmp_doc, int(getattr(annot, "xref", 0) or 0))
+            is_markup = subtype in _markups.MARKUP_SUBTYPES
+            if (mode == "base_only" and is_markup) or (mode == "markups_only" and not is_markup):
+                tmp_page.delete_annot(annot)
+        if mode == "markups_only":
+            tmp_doc.xref_set_key(tmp_page.xref, "Contents", "null")
+            tmp_page = tmp_doc.load_page(0)
+            return tmp_doc, tmp_page
     tmp_page.add_redact_annot(tmp_page.rect)
     try:
         tmp_page.apply_redactions(
@@ -12357,34 +12373,77 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
     asset_dir = _raster_asset_dir()
     asset_dir.mkdir(parents=True, exist_ok=True)
 
-    tmp_doc = None
-    render_page = page
+    tmp_docs = []
+    base_render_page = page
+    markup_render_page = page
     patches_include_page_ink = False
+    has_markup_images = bool(markup_instances and markup_parent is not None)
     try:
-        try:
-            tmp_doc, render_page = _images_only_page_copy(pdf_doc, page)
-        except (RuntimeError, ValueError, TypeError, OSError) as exc:
-            _warn(
-                f"Page {page_num}: images-only copy failed ({exc}); "
-                "image patches rendered from the full page may include "
-                "overlapping page ink"
-            )
-            render_page = page
-            patches_include_page_ink = True
+        if has_markup_images:
+            try:
+                base_tmp_doc, base_render_page = _images_only_page_copy(
+                    pdf_doc, page, mode="base_only"
+                )
+                tmp_docs.append(base_tmp_doc)
+                markup_tmp_doc, markup_render_page = _images_only_page_copy(
+                    pdf_doc, page, mode="markups_only"
+                )
+                tmp_docs.append(markup_tmp_doc)
+            except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                _warn(
+                    f"Page {page_num}: images-only markup split failed ({exc}); "
+                    "image patches rendered from the full page may include "
+                    "overlapping page ink"
+                )
+                base_render_page = page
+                markup_render_page = page
+                patches_include_page_ink = True
+        else:
+            try:
+                tmp_doc, copy_page = _images_only_page_copy(pdf_doc, page)
+                tmp_docs.append(tmp_doc)
+                base_render_page = copy_page
+                markup_render_page = copy_page
+            except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                _warn(
+                    f"Page {page_num}: images-only copy failed ({exc}); "
+                    "image patches rendered from the full page may include "
+                    "overlapping page ink"
+                )
+                base_render_page = page
+                markup_render_page = page
+                patches_include_page_ink = True
 
-        img_group = _make_group(parent, "Images", fc_doc)
-        if (
-            len(instances) > DENSE_EMBEDDED_IMAGE_INSTANCE_THRESHOLD
-            and not patches_include_page_ink
-        ):
-            # One dense composite holds every picture, a markup's included.
+        base_entries = [
+            (idx, entry)
+            for idx, entry in enumerate(instances, start=1)
+            if idx not in markup_instances
+        ]
+        markup_entries = [
+            (idx, entry)
+            for idx, entry in enumerate(instances, start=1)
+            if idx in markup_instances
+        ]
+        img_group = _make_group(parent, "Images", fc_doc) if base_entries else None
+
+        def _place_dense_composite(
+            src_page,
+            group_entries,
+            target_grp,
+            *,
+            plane_name: str,
+            source_item_id: str,
+            file_tag: str,
+            is_markup_composite: bool = False,
+        ) -> int:
+            group_instances = [entry for _i, entry in group_entries]
             profile = getattr(opts, "_active_page_profile", {}) or {}
             _emit_progress(
                 opts,
                 page_number=int(page_num),
                 stage="images",
                 label=(
-                    f"Rendering {len(instances)} embedded images as one composite"
+                    f"Rendering {len(group_instances)} embedded images as one composite"
                 ),
                 page_percent=94,
                 completed_units=(
@@ -12397,9 +12456,9 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
             try:
                 dpi = _adaptive_patch_dpi(page, opts, page.rect)
                 zoom = dpi / 72.0
-                pix = render_page.get_pixmap(
+                pix = src_page.get_pixmap(
                     matrix=fitz.Matrix(zoom, zoom),
-                    clip=render_page.rect,
+                    clip=src_page.rect,
                     alpha=True,
                 )
                 if int(getattr(pix, "width", 0) or 0) <= 0 or int(
@@ -12407,12 +12466,12 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                 ) <= 0:
                     raise RuntimeError("dense image composite contains no pixels")
                 img_path = asset_dir / (
-                    "img_%s_p%d_composite_%ddpi.png"
-                    % (digest[:16], page_num, dpi)
+                    "img_%s_p%d_%s_%ddpi.png"
+                    % (digest[:16], page_num, file_tag, dpi)
                 )
                 raster_sha256 = _save_pixmap_atomic(pix, img_path)
                 manifest_sha256 = _embedded_image_manifest_sha256(
-                    instances,
+                    group_instances,
                     pdf_sha256=digest,
                     page_num=page_num,
                 )
@@ -12438,9 +12497,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                 if w_units <= 0.0 or h_units <= 0.0:
                     raise ValueError("dense image composite placement has no area")
 
-                ip = fc_doc.addObject(
-                    "Image::ImagePlane", "PDF_Images_p%d_Composite" % page_num
-                )
+                ip = fc_doc.addObject("Image::ImagePlane", plane_name)
                 if ip is None:
                     raise RuntimeError("ImagePlane factory returned no new host object")
                 ip.ImageFile = str(img_path)
@@ -12465,13 +12522,11 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                 ip.PDFRasterFile = str(img_path)
                 ip.PDFSourceSHA256 = digest
                 ip.PDFRasterSHA256 = raster_sha256
-                ip.PDFEmbeddedImageInstanceCount = len(instances)
+                ip.PDFEmbeddedImageInstanceCount = len(group_instances)
                 ip.PDFEmbeddedImageManifestSHA256 = manifest_sha256
                 ip.PDFEmbeddedImageDelivery = "dense_images_only_composite_v1"
-                _annotate_text_host_object(
-                    ip, "p%d:images-composite" % int(page_num), "raster"
-                )
-                img_group.addObject(ip)
+                _annotate_text_host_object(ip, source_item_id, "raster")
+                target_grp.addObject(ip)
 
                 entity_id = _host_object_id(ip)
                 live = fc_doc.getObject(entity_id)
@@ -12490,7 +12545,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                     or str(getattr(ip, "PDFRasterSHA256", ""))
                     != raster_file_evidence["source_asset_sha256"]
                     or int(getattr(ip, "PDFEmbeddedImageInstanceCount", 0) or 0)
-                    != len(instances)
+                    != len(group_instances)
                     or str(getattr(ip, "PDFEmbeddedImageManifestSHA256", ""))
                     != manifest_sha256
                     or str(getattr(ip, "PDFEmbeddedImageDelivery", ""))
@@ -12502,8 +12557,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                         abs(anchor[index] - expected_anchor[index]) > 1e-7
                         for index in range(3)
                     )
-                    or getattr(ip, "PDFSourceItemId", None)
-                    != "p%d:images-composite" % int(page_num)
+                    or getattr(ip, "PDFSourceItemId", None) != source_item_id
                     or getattr(ip, "PDFRepresentation", None) != "raster"
                 ):
                     raise RuntimeError(
@@ -12512,7 +12566,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
             except Exception:
                 if ip is not None:
                     try:
-                        _remove_owned_text_objects(fc_doc, img_group, [ip])
+                        _remove_owned_text_objects(fc_doc, target_grp, [ip])
                     except Exception:
                         pass
                 raise
@@ -12520,36 +12574,77 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
             opts.image_plane_count = int(
                 getattr(opts, "image_plane_count", 0) or 0
             ) + 1
+            if is_markup_composite:
+                opts._markup_pictures["placed"] += len(group_instances)
             report_extra = dict(getattr(opts, "_report_extra", {}) or {})
             dense_records = list(report_extra.get("dense_image_composites") or [])
             dense_records.append(
                 {
                     "page_number": int(page_num),
-                    "source_instance_count": len(instances),
+                    "source_instance_count": len(group_instances),
                     "manifest_sha256": manifest_sha256,
                     "raster_sha256": raster_sha256,
                     "dpi": int(dpi),
                     "pixel_width": int(getattr(pix, "width", 0) or 0),
                     "pixel_height": int(getattr(pix, "height", 0) or 0),
                     "delivery": "dense_images_only_composite_v1",
+                    **({"markup": True} if is_markup_composite else {}),
                 }
             )
             report_extra["dense_image_composites"] = dense_records
             opts._report_extra = report_extra
-            if opts.auto_reason:
+            if opts.auto_reason and not is_markup_composite:
                 opts.auto_reason = str(opts.auto_reason).replace(
                     "embedded images placed individually (no full-page underlay)",
                     "dense embedded images consolidated into one transparent "
                     "images-only composite (no text/vector underlay)",
                 )
             _msg(
-                f"Page {page_num}: consolidated {len(instances)} embedded image "
+                f"Page {page_num}: consolidated {len(group_instances)} embedded image "
                 "instances into one transparent images-only plane"
             )
             return 1
 
-        placed = 0
-        for idx, (rect, xref, _image_digest) in enumerate(instances, start=1):
+        dense_placed = 0
+        remaining_entries = []
+        if (
+            len(base_entries) > DENSE_EMBEDDED_IMAGE_INSTANCE_THRESHOLD
+            and not patches_include_page_ink
+        ):
+            dense_placed += _place_dense_composite(
+                base_render_page,
+                base_entries,
+                img_group,
+                plane_name="PDF_Images_p%d_Composite" % page_num,
+                source_item_id="p%d:images-composite" % int(page_num),
+                file_tag="composite",
+                is_markup_composite=False,
+            )
+        else:
+            remaining_entries.extend(base_entries)
+
+        if (
+            len(markup_entries) > DENSE_EMBEDDED_IMAGE_INSTANCE_THRESHOLD
+            and not patches_include_page_ink
+            and markup_parent is not None
+        ):
+            dense_placed += _place_dense_composite(
+                markup_render_page,
+                markup_entries,
+                markup_parent(),
+                plane_name="PDF_MarkupImages_p%d_Composite" % page_num,
+                source_item_id="p%d:markup-images-composite" % int(page_num),
+                file_tag="markup_composite",
+                is_markup_composite=True,
+            )
+        else:
+            remaining_entries.extend(markup_entries)
+
+        if not remaining_entries:
+            return dense_placed
+
+        individual_placed = 0
+        for idx, (rect, xref, _image_digest) in remaining_entries:
             profile = getattr(opts, "_active_page_profile", {}) or {}
             total_units = int(profile.get("total_units", 0) or 0)
             _emit_progress(
@@ -12568,7 +12663,9 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                 total_units=total_units,
             )
             ip = None
-            target_group = markup_parent() if idx in markup_instances else img_group
+            is_markup_img = idx in markup_instances
+            target_group = markup_parent() if is_markup_img else img_group
+            patch_source_page = markup_render_page if is_markup_img else base_render_page
             try:
                 dpi = _adaptive_patch_dpi(page, opts, rect)
                 zoom = dpi / 72.0
@@ -12587,7 +12684,11 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                         from PDFImagePaintOrderProof import exact_image_bytes
                     pix = fitz.Pixmap(exact_image_bytes(page, image_plan, fitz))
                 else:
-                    pix = render_page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=rect)
+                    pix = patch_source_page.get_pixmap(
+                        matrix=fitz.Matrix(zoom, zoom),
+                        clip=rect,
+                        alpha=is_markup_img,
+                    )
                 if int(getattr(pix, "width", 0) or 0) <= 0 or int(
                         getattr(pix, "height", 0) or 0) <= 0:
                     raise RuntimeError("image patch contains no pixels")
@@ -12653,7 +12754,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                 _annotate_text_host_object(
                     ip, "p%d:img%d" % (int(page_num), idx), "raster")
                 target_group.addObject(ip)
-                placed += 1
+                individual_placed += 1
                 if idx in markup_instances:
                     opts._markup_pictures["placed"] += 1
                 if xref in masked_xrefs:
@@ -12673,20 +12774,20 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                         _remove_owned_text_objects(fc_doc, target_group, [ip])
                     except Exception:
                         pass
-        if placed:
+        if individual_placed:
             opts.image_plane_count = int(
-                getattr(opts, "image_plane_count", 0) or 0) + placed
+                getattr(opts, "image_plane_count", 0) or 0) + individual_placed
             _msg(
-                f"Page {page_num}: placed {placed} embedded image"
-                f"{'s' if placed != 1 else ''} individually"
+                f"Page {page_num}: placed {individual_placed} embedded image"
+                f"{'s' if individual_placed != 1 else ''} individually"
                 + (" (patches may include overlapping page ink)"
                    if patches_include_page_ink else "")
             )
-        return placed
+        return dense_placed + individual_placed
     finally:
-        if tmp_doc is not None:
+        for doc_copy in tmp_docs:
             try:
-                tmp_doc.close()
+                doc_copy.close()
             except Exception:
                 pass
 

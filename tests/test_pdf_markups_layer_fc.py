@@ -79,34 +79,45 @@ try:
     result["markup_stroke_colors"] = sorted({
         str(getattr(o, "PDFStrokeRGB", "")) for o in shapes if o.Name in in_markups} - {""})
 
-    # Exercise hiding PDF MARKUPS and inspect which objects remain visible.
+    # Exercise hiding ONLY the PDF MARKUPS group itself (never iterating children)
+    # and inspect which objects remain effectively visible in the document tree.
     if os.environ.get("BCS_PROBE_HIDE_MARKUPS") == "1" and markup_groups:
-        def hide_tree(obj):
-            if hasattr(obj, "Visibility"):
-                obj.Visibility = False
-            if is_group(obj):
-                for child in obj.Group:
-                    hide_tree(child)
-
         for grp in markup_groups:
-            hide_tree(grp)
+            if hasattr(grp, "Visibility"):
+                grp.Visibility = False
+            vo = getattr(grp, "ViewObject", None)
+            if vo is not None and hasattr(vo, "Visibility"):
+                vo.Visibility = False
         doc.recompute()
-        hidden_names = {
-            o.Name for o in doc.Objects
-            if hasattr(o, "Visibility") and not bool(o.Visibility)
-        }
+
+        def effectively_visible(obj, seen=None):
+            if hasattr(obj, "Visibility") and not bool(obj.Visibility):
+                return False
+            seen = set() if seen is None else seen
+            if obj.Name in seen:
+                return True
+            seen.add(obj.Name)
+            parent_groups = [p for p in getattr(obj, "InList", ()) if is_group(p)]
+            if not parent_groups:
+                return True
+            return any(effectively_visible(p, seen.copy()) for p in parent_groups)
+
         result["hidden_markup_groups"] = [
             {"name": g.Name, "visibility": bool(getattr(g, "Visibility", True))}
             for g in markup_groups
         ]
         result["visible_edges_after_hide"] = sum(
-            len(o.Shape.Edges) for o in shapes if o.Name not in hidden_names
+            len(o.Shape.Edges) for o in shapes if effectively_visible(o)
         )
         result["visible_texts_after_hide"] = sorted(
             text_of(o) for o in doc.Objects
             if "PDFSourceItemId" in o.PropertiesList and not is_group(o)
-            and o.Name not in hidden_names
+            and effectively_visible(o)
         )
+        result["markup_children_effectively_visible"] = [
+            o.Name for o in doc.Objects
+            if o.Name in in_markups and not is_group(o) and effectively_visible(o)
+        ]
     result["ok"] = True
 except BaseException:
     result["error"] = traceback.format_exc()[-3000:]
@@ -251,6 +262,7 @@ def test_hiding_pdf_markups_restores_base_drawing_including_mixed_fraction(
         freecadcmd, tmp_path / "mixed", freecad_user_home, mixed_pdf, "auto", hide_markups=True
     )
     assert hidden_res["hidden_markup_groups"] == [{"name": hidden_res["markup_groups"][0]["name"], "visibility": False}]
+    assert hidden_res["markup_children_effectively_visible"] == []
     assert hidden_res["visible_edges_after_hide"] == base_res["edges"]
     assert hidden_res["visible_texts_after_hide"] == sorted(t for t, _ in base_res["text_items"])
     assert report["extra"]["pdf_markups"]["text_items"] == 1

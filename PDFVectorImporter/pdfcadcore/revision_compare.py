@@ -553,10 +553,26 @@ def pair_sheets(old_ids: Sequence[SheetId], new_ids: Sequence[SheetId]) -> List[
         pairs.append({"old_index": oi, "new_index": ni, "paired_by": "page_index",
                       "needs_confirmation": True,
                       "pair_note": "paired by page number: " + "; ".join(why)})
+    unmatched_old_pages = [oi + 1 for oi in loose_old]
+    unmatched_new_pages = [ni + 1 for ni in loose_new]
     for ni in only_new:
-        pairs.append({"old_index": None, "new_index": ni, "paired_by": "only_in_new",
-                      "needs_confirmation": False,
-                      "pair_note": "sheet is only in the new set"})
+        if unmatched_old_pages:
+            pages_str = ", ".join(str(p) for p in unmatched_old_pages[:5])
+            if len(unmatched_old_pages) > 5:
+                pages_str += f" (+{len(unmatched_old_pages) - 5} more)"
+            pairs.append({
+                "old_index": None, "new_index": ni, "paired_by": "only_in_new",
+                "needs_confirmation": True,
+                "pair_note": (
+                    f"sheet {new_ids[ni].value} has no matching number in the old set, "
+                    f"but unmatched old page(s) {pages_str} had no unique sheet number "
+                    "and could be its counterpart"
+                ),
+            })
+        else:
+            pairs.append({"old_index": None, "new_index": ni, "paired_by": "only_in_new",
+                          "needs_confirmation": False,
+                          "pair_note": "sheet is only in the new set"})
     for ni in loose_new:
         reason = ("no sheet number read" if not new_ids[ni].key
                   else (f"sheet number {new_ids[ni].value} not unique" if new_ids[ni].key not in new_map
@@ -565,9 +581,23 @@ def pair_sheets(old_ids: Sequence[SheetId], new_ids: Sequence[SheetId]) -> List[
                       "needs_confirmation": True,
                       "pair_note": f"unpaired new page {ni + 1}: {reason}"})
     for oi in only_old:
-        pairs.append({"old_index": oi, "new_index": None, "paired_by": "only_in_old",
-                      "needs_confirmation": False,
-                      "pair_note": "sheet is only in the old set"})
+        if unmatched_new_pages:
+            pages_str = ", ".join(str(p) for p in unmatched_new_pages[:5])
+            if len(unmatched_new_pages) > 5:
+                pages_str += f" (+{len(unmatched_new_pages) - 5} more)"
+            pairs.append({
+                "old_index": oi, "new_index": None, "paired_by": "only_in_old",
+                "needs_confirmation": True,
+                "pair_note": (
+                    f"sheet {old_ids[oi].value} has no matching number in the new set, "
+                    f"but unmatched new page(s) {pages_str} had no unique sheet number "
+                    "and could be its counterpart"
+                ),
+            })
+        else:
+            pairs.append({"old_index": oi, "new_index": None, "paired_by": "only_in_old",
+                          "needs_confirmation": False,
+                          "pair_note": "sheet is only in the old set"})
     for oi in loose_old:
         reason = ("no sheet number read" if not old_ids[oi].key
                   else (f"sheet number {old_ids[oi].value} not unique" if old_ids[oi].key not in old_map

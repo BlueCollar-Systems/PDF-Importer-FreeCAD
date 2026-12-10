@@ -575,6 +575,25 @@ def test_pairing_rules():
     assert pairs[2]["paired_by"] == "only_in_new"
     assert pairs[2]["needs_confirmation"] is True
     assert "no sheet number read" in pairs[2]["pair_note"]
+    # An added sheet must stay unconfirmed when an unmatched old page lacks a
+    # unique sheet number and could be its counterpart (and reverse for removals).
+    pairs = rc.pair_sheets(_ids("E-1", ""), _ids("E-1", "E-2"))
+    by_pair = {(p["old_index"], p["new_index"]): p for p in pairs}
+    assert by_pair[(0, 0)]["needs_confirmation"] is False
+    assert by_pair[(None, 1)]["paired_by"] == "only_in_new"
+    assert by_pair[(None, 1)]["needs_confirmation"] is True
+    assert "unmatched old page(s) 2" in by_pair[(None, 1)]["pair_note"]
+    assert by_pair[(1, None)]["paired_by"] == "only_in_old"
+    assert by_pair[(1, None)]["needs_confirmation"] is True
+
+    pairs = rc.pair_sheets(_ids("E-1", "E-2"), _ids("E-1", ""))
+    by_pair = {(p["old_index"], p["new_index"]): p for p in pairs}
+    assert by_pair[(0, 0)]["needs_confirmation"] is False
+    assert by_pair[(1, None)]["paired_by"] == "only_in_old"
+    assert by_pair[(1, None)]["needs_confirmation"] is True
+    assert "unmatched new page(s) 2" in by_pair[(1, None)]["pair_note"]
+    assert by_pair[(None, 1)]["paired_by"] == "only_in_new"
+    assert by_pair[(None, 1)]["needs_confirmation"] is True
     # Few numbers match: the matched sheet still pairs by number; the rest
     # pair by page (an unmatched number is more likely misread), with a note.
     pairs = rc.pair_sheets(_ids("E-1", "X1", "X2", "X3"), _ids("Y0", "Y1", "Y2", "E-1"))
@@ -587,6 +606,55 @@ def test_pairing_rules():
     assert "sheet numbers differ (X1 / Y1)" in note
     assert "only 1 of 4 sheet numbers matched" in note
     assert [p["needs_confirmation"] for p in pairs] == [True, True, True, False]
+
+
+def test_unreadable_old_or_new_counterpart_flags_added_and_removed_sheets(tmp_path):
+    # Case 1: old page 2 has no readable sheet number; new page 2 reads as E-2.
+    # E-2 must NOT be presented as a confirmed new sheet without a warning.
+    old = _pdf(tmp_path / "old_add.pdf", [{"sheet": "E-1"}, {"title": False}])
+    new = _pdf(tmp_path / "new_add.pdf", [{"sheet": "E-1"}, {"sheet": "E-2"}])
+    result = rc.compare_pdfs(str(old), str(new))
+    assert result["summary"]["sheets_needing_confirmation"] == 2
+    assert result["warnings"]
+    by_sheet = {p["sheet"]: p for p in result["pairs"]}
+    assert by_sheet["E-1"]["needs_confirmation"] is False
+    assert by_sheet["E-1"]["warnings"] == []
+    added = by_sheet["E-2"]
+    assert added["paired_by"] == "only_in_new"
+    assert added["needs_confirmation"] is True
+    assert added["warnings"] and "unmatched old page(s) 2" in added["warnings"][0]
+    out_pdf = tmp_path / "review_add.pdf"
+    listing = rc.write_review_pdf(str(new), result, str(out_pdf))
+    review = pymupdf.open(str(out_pdf))
+    try:
+        added_page_text = review[listing + 1].get_text()
+        assert "UNCONFIRMED SHEET PAIRING - CONFIRM BEFORE TRUSTING CHANGE CLOUDS" in added_page_text
+        assert "[UNCONFIRMED PAIR]" in added_page_text
+    finally:
+        review.close()
+
+    # Case 2 (reverse): old page 2 reads as E-2; new page 2 has no readable sheet number.
+    old_r = _pdf(tmp_path / "old_rem.pdf", [{"sheet": "E-1"}, {"sheet": "E-2"}])
+    new_r = _pdf(tmp_path / "new_rem.pdf", [{"sheet": "E-1"}, {"title": False}])
+    result_r = rc.compare_pdfs(str(old_r), str(new_r))
+    assert result_r["summary"]["sheets_needing_confirmation"] == 2
+    assert result_r["warnings"]
+    by_sheet_r = {p["sheet"]: p for p in result_r["pairs"]}
+    assert by_sheet_r["E-1"]["needs_confirmation"] is False
+    removed = by_sheet_r["E-2"]
+    assert removed["paired_by"] == "only_in_old"
+    assert removed["needs_confirmation"] is True
+    assert removed["warnings"] and "unmatched new page(s) 2" in removed["warnings"][0]
+    out_pdf_r = tmp_path / "review_rem.pdf"
+    listing_r = rc.write_review_pdf(str(new_r), result_r, str(out_pdf_r))
+    review_r = pymupdf.open(str(out_pdf_r))
+    try:
+        listing_text = "\n".join(review_r[i].get_text() for i in range(listing_r))
+        assert "[CONFIRM PAIRING]" in listing_text
+        assert "unmatched new page(s) 2" in listing_text
+        assert "UNCONFIRMED SHEET PAIRING" in review_r[listing_r + 1].get_text()
+    finally:
+        review_r.close()
 
 
 def test_bbox_to_model_matches_extract_page_mapping():

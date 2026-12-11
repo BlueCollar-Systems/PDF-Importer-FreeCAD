@@ -172,8 +172,11 @@ def _discard_picture(doc, parent, obj):
 
 def apply_composites(page, capsule_proofs, *, pdf_path, source_sha256, page_number,
                      doc, parent, objects, mapper, asset_dir, fitz, remaining_pixels=64_000_000,
-                     undelivered=None):
+                     undelivered=None, parent_for=None):
     """Create separate embedded display planes; never replace a text item.
+
+    ``parent_for(source_paint_order)``, when given, chooses each plane's group
+    (a PDF markup's plane goes where its source object went).
 
     One picture whose pixels cannot be written or copied into FreeCAD's
     document cache (OSError) is left out instead of failing the page: the
@@ -203,6 +206,8 @@ def apply_composites(page, capsule_proofs, *, pdf_path, source_sha256, page_numb
     try:
         for recipe, ((capsule, shape_sha), geometry), (png, pixel_proof) in zip(recipes, bindings, pixels, strict=True):
             obj = None
+            target = (parent_for(recipe.get("source_paint_order"))
+                      if parent_for is not None else parent)
             try:
                 path = Path(asset_dir) / ("nontext_" + pixel_proof["png_sha256"] + ".png")
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -228,8 +233,8 @@ def apply_composites(page, capsule_proofs, *, pdf_path, source_sha256, page_numb
                 _property(obj, "App::PropertyString", "PDFSourceSHA256", source_sha256)
                 _property(obj, "App::PropertyBool", "PDFDisplayOnlyGeometry", True)
                 _property(obj, "App::PropertyString", PROPERTY, json.dumps(data, sort_keys=True))
-                if parent is not doc and hasattr(parent, "addObject"):
-                    parent.addObject(obj)
+                if target is not doc and hasattr(target, "addObject"):
+                    target.addObject(obj)
             except OSError as exc:
                 if undelivered is None:
                     raise  # a caller that cannot list it keeps the old fail-closed rule
@@ -237,7 +242,7 @@ def apply_composites(page, capsule_proofs, *, pdf_path, source_sha256, page_numb
                 # source geometry under it is untouched and every other item stays.
                 if obj is not None:
                     created.remove(obj)
-                    _discard_picture(doc, parent, obj)
+                    _discard_picture(doc, target, obj)
                 if undelivered is not None:
                     undelivered.append(dict(
                         page_number=int(page_number),

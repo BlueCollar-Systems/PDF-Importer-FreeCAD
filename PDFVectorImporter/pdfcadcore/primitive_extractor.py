@@ -329,11 +329,14 @@ def extract_page(
 
     primitives = []
     preserve_edge_ids = set()
-    from .drawing_clips import get_clip_aware_drawings, resolve_covered_clip_fills
+    from .drawing_clips import drawing_markups, get_clip_aware_drawings, resolve_covered_clip_fills
+    from .markup_annotations import MARKUP_KEY, MARKUP_LAYER
 
     if drawings is None:
         drawings = get_clip_aware_drawings(page)
+        drawing_markup_match = drawing_markups(drawings)
     else:
+        drawing_markup_match = drawing_markups(drawings)
         drawings = resolve_covered_clip_fills(drawings)
 
     for path_group in drawings:
@@ -352,7 +355,9 @@ def extract_page(
             width = None
         dashes, dash_phase = _parse_dashes(path_group.get("dashes"))
         close_path = path_group.get("closePath", False)
-        layer_name = path_group.get("oc") or path_group.get("layer")
+        # A PDF markup (annotation) goes on its own layer whatever OCG it names.
+        layer_name = (MARKUP_LAYER if path_group.get(MARKUP_KEY)
+                      else path_group.get("oc") or path_group.get("layer"))
         clip_fill_group = (
             path_group.get("bcs_clip_fill_group_id")
             if path_group.get("bcs_compound_clip_fill") else None
@@ -544,6 +549,7 @@ def extract_page(
         )
         primitives = non_candidates + arc_candidates
 
+    text_markups: dict = {}
     text_items = _extract_text(
         page,
         page_h_pts,
@@ -551,6 +557,7 @@ def extract_page(
         flip_y,
         scale,
         to_model=to_model,
+        markup_out=text_markups,
     )
     layers = _collect_page_layers(primitives)
 
@@ -561,6 +568,15 @@ def extract_page(
         layers=layers, xobject_names=[]
     )
     page_data._source_drawings = drawings
+    # Not a dataclass field, so a page's primitives and text items compare and
+    # print exactly as before. Hosts put the listed text item ids (and every
+    # primitive on MARKUP_LAYER) on their PDF MARKUPS layer.
+    page_data.markups = {
+        "layer": MARKUP_LAYER,
+        "drawing_rows": drawing_markup_match,
+        "text": text_markups.get("match"),
+        "text_item_ids": tuple(text_markups.get("item_ids", ())),
+    }
     from .generic_classifier import classify_text
     from .resolved_scale import resolve_page_scale
 
@@ -946,7 +962,14 @@ def _extract_text(
     page_w=None,
     rotation=0,
     to_model=None,
+    markup_out=None,
 ) -> List[NormalizedText]:
+    """Page text as NormalizedText items.
+
+    When ``markup_out`` (a dict) is given, the ids of items a PDF markup
+    annotation painted go in ``markup_out["item_ids"]`` and the measurement in
+    ``markup_out["match"]``. The items themselves are the same either way.
+    """
     items = []
     if to_model is None:
         raw_page_w = float(page_w if page_w is not None else 0.0)
@@ -961,11 +984,22 @@ def _extract_text(
         )
     try:
         tdict = _raw_text_with_source_quads(page)
+        source_text = _raw_text_with_source_quads
     except (AssertionError, RuntimeError, TypeError, ValueError):
         try:
             tdict = page.get_text("dict")
+            source_text = _dict_text
         except (RuntimeError, TypeError, ValueError):
             return items
+    markup_spans = frozenset()
+    if markup_out is not None:
+        # Measured on the spans exactly as MuPDF gave them, before glyph-code
+        # recovery rewrites any; the twin page gets the same extraction.
+        from .markup_annotations import markup_text_spans
+
+        markup_spans, markup_out["match"] = markup_text_spans(page, tdict, source_text)
+    # id -> item; holding the item keeps its id from being reused.
+    markup_items = {}
     # A font whose PDF Unicode map is unusable delivers spans as raw glyph
     # codes, not characters. Recover them only where this document proves the
     # mapping; an unproven span stays exactly as MuPDF gave it and is reported.
@@ -980,10 +1014,10 @@ def _extract_text(
         font_catalog = None
     glyph_queues = _trace_glyph_queues(page)
 
-    for block in tdict.get("blocks", []):
+    for block_index, block in enumerate(tdict.get("blocks", [])):
         if block.get("type") != 0:
             continue
-        for line in block.get("lines", []):
+        for line_index, line in enumerate(block.get("lines", [])):
             spans = line.get("spans", [])
             if not spans:
                 continue
@@ -1008,7 +1042,7 @@ def _extract_text(
             # CAD PDFs often store a visual "line" as multiple positioned
             # spans; collapsing them into one string at the first-span
             # origin causes alignment drift and label overlap in viewers.
-            for span in spans:
+            for span_index, span in enumerate(spans):
                 text, raw_chars = _span_text_and_chars(span)
                 if text == "":
                     continue
@@ -1085,6 +1119,8 @@ def _extract_text(
                     font_asset=font_asset,
                     font_failure=font_failure,
                 ))
+                if (block_index, line_index, span_index) in markup_spans:
+                    markup_items[id(items[-1])] = items[-1]
     # Stacked-fraction spans ("7" over "16", or "716" + "/") ARE the
     # dimension value 7/16 on fabrication drawings; extraction owns this
     # semantic merge (RB-16 cross-host golden, stacked-fraction-extract).
@@ -1097,7 +1133,14 @@ def _extract_text(
     # counter state or earlier imported documents.
     for index, item in enumerate(items):
         item.id = index + 1
+    if markup_out is not None:
+        # A merged fraction is a new item; it stays with the page's content.
+        markup_out["item_ids"] = [item.id for item in items if id(item) in markup_items]
     return items
+
+
+def _dict_text(page):
+    return page.get_text("dict")
 
 
 # ── Stacked-fraction merger ──

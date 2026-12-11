@@ -66,9 +66,11 @@ from pdfcadcore.primitive_extractor import _composite_alpha, _span_alpha
 from pdfcadcore.import_bounds import sheet_xy as _sheet_xy
 from pdfcadcore.drawing_clips import (
     clip_fill_issues,
+    drawing_markups,
     get_clip_aware_drawings,
     summarize_clip_fill_issues,
 )
+from pdfcadcore import markup_annotations as _markups
 from pdfcadcore.glyph_code_recovery import (
     copy_recovered_text,
     glyph_code_delivery_block,
@@ -1008,6 +1010,77 @@ def _record_clip_fill_issues(opts: ImportOptions, page_num: int, issues, step: i
             block["issues_truncated"] = True
 
 
+def _record_page_markups(opts: ImportOptions, page, page_num: int, *, grouped: bool,
+                         drawing_match, drawing_items: int, text_items: int,
+                         drawings_in_page_raster: bool) -> None:
+    """Count one page's PDF markups in the report's ``pdf_markups`` block.
+
+    A page without markup annotations adds nothing, so a PDF without markups
+    gets no block at all. The block lives in ``_report_extra`` so a cancelled
+    or rolled-back page takes its counts with it.
+    """
+    try:
+        markups = _markups.page_annotations(page)[0]
+    except Exception as exc:  # noqa: BLE001 - counting must never cost the page
+        _warn(f"Page {page_num}: PDF markups could not be counted: {exc}")
+        return
+    if not markups:
+        return
+    text_match = (getattr(opts, "_markup_text", None) or {}).get("match")
+    pictures = getattr(opts, "_markup_pictures", None) or {}
+    measured = [m for m in (drawing_match, text_match) if m is not None
+                and m.status != _markups.STATUS_NONE]
+    statuses = {m.status for m in measured}
+    if not measured:
+        # Nothing on this page was extracted as vectors or text (raster page).
+        status = "in_page_raster" if drawings_in_page_raster else "not_measured"
+    else:
+        status = next((s for s in (_markups.STATUS_UNAVAILABLE, _markups.STATUS_PARTIAL)
+                       if s in statuses), _markups.STATUS_PROVEN)
+    unproven = sum(int(m.unproven) for m in measured)
+    reasons = sorted({str(m.reason)[:300] for m in measured if m.reason})
+    by_subtype = _markups.MarkupMatch(annotations=tuple(markups)).by_subtype
+    record = {
+        "page": int(page_num),
+        "annotations": len(markups),
+        "by_subtype": by_subtype,
+        "drawing_items": int(drawing_items),
+        "text_items": int(text_items),
+        "pictures": int(pictures.get("placed", 0) if grouped else pictures.get("found", 0)),
+        "unproven_items": unproven,
+        "status": status,
+    }
+    if drawings_in_page_raster:
+        record["drawings_in_page_raster"] = True
+    if reasons:
+        record["reasons"] = reasons
+    report_extra = dict(getattr(opts, "_report_extra", None) or {})
+    block = dict(report_extra.get("pdf_markups") or {
+        "layer": _markups.MARKUP_LAYER, "grouped": bool(grouped), "annotations": 0,
+        "by_subtype": {}, "drawing_items": 0, "text_items": 0, "pictures": 0,
+        "unproven_items": 0, "pages": []})
+    for key in ("annotations", "drawing_items", "text_items", "pictures", "unproven_items"):
+        block[key] = int(block.get(key, 0)) + record[key]
+    totals = dict(block.get("by_subtype") or {})
+    for subtype, count in by_subtype.items():
+        totals[subtype] = int(totals.get(subtype, 0)) + count
+    block["by_subtype"] = dict(sorted(totals.items()))
+    block["pages"] = list(block.get("pages") or []) + [record]
+    report_extra["pdf_markups"] = block
+    opts._report_extra = report_extra
+    where = (f"layer {_markups.MARKUP_LAYER}" if grouped
+             else "the page groups (Grouping: Page only)")
+    _msg(f"Page {page_num}: {len(markups)} PDF markup(s): {drawing_items} drawing item(s), "
+         f"{text_items} text item(s), {record['pictures']} picture(s) on {where}"
+         + (" (their drawing is inside the page picture)" if drawings_in_page_raster else ""))
+    if status in (_markups.STATUS_PARTIAL, _markups.STATUS_UNAVAILABLE):
+        what = (f"{unproven} PDF markup item(s) could not be told apart from the drawing"
+                if status == _markups.STATUS_PARTIAL
+                else "some PDF markups could not be measured")
+        _warn(f"Page {page_num}: {what} and stay with it"
+              + (f" ({reasons[0]})" if reasons else ""))
+
+
 def _record_optional_analysis_declined(
         opts: ImportOptions, page_num: int, analysis: str, declined) -> None:
     """Note an optional source proof that declined its input on one page.
@@ -1165,6 +1238,9 @@ def _page_text_dict(page, opts: Optional["ImportOptions"] = None) -> Dict[str, A
     dictionaries and costs nothing extra.
     """
     tdict = page.get_text("dict") or {}
+    # Which spans PDF markups painted is measured on the spans exactly as
+    # MuPDF gave them, before recovery can rewrite any.
+    _remember_markup_text(page, tdict, opts)
     try:
         if not page_delivers_glyph_codes(page):
             return tdict
@@ -1179,6 +1255,29 @@ def _page_text_dict(page, opts: Optional["ImportOptions"] = None) -> Dict[str, A
         )
     _keep_glyph_code_records(page, opts)
     return tdict
+
+
+def _page_key(page):
+    return (id(getattr(page, "parent", None)), int(getattr(page, "number", 0) or 0))
+
+
+def _remember_markup_text(page, tdict, opts) -> None:
+    """Keep the (block, line, span) keys of this page's markup text spans."""
+    if opts is None:
+        return
+    cached = getattr(opts, "_markup_text", None)
+    if isinstance(cached, dict) and cached.get("key") == _page_key(page):
+        return
+    spans, match = _markups.markup_text_spans(
+        page, tdict, lambda twin_page: twin_page.get_text("dict") or {})
+    opts._markup_text = {"key": _page_key(page), "spans": spans, "match": match}
+
+
+def _markup_text_spans(page, opts) -> frozenset:
+    cached = getattr(opts, "_markup_text", None)
+    if isinstance(cached, dict) and cached.get("key") == _page_key(page):
+        return cached["spans"]
+    return frozenset()
 
 
 def _glyph_code_records(opts: "ImportOptions") -> List[Dict[str, Any]]:
@@ -11451,8 +11550,13 @@ def _render_canonical_text_items(
     opts: ImportOptions,
     pdf_sha256: str,
     raw_tdict: Optional[dict] = None,
+    markup_parent=None,
 ) -> Dict[str, Any]:
-    """Deliver raw PDF spans through the finite item representation contract."""
+    """Deliver raw PDF spans through the finite item representation contract.
+
+    Items a PDF markup painted are delivered into ``markup_parent()`` instead
+    of ``parent_group`` when it is given; nothing else about them changes.
+    """
     requested = _normalize_requested_text_type(str(opts.text_mode or ""))
     source_page_quad = None
     if fitz is not None and isinstance(page, fitz.Page):
@@ -11466,6 +11570,14 @@ def _render_canonical_text_items(
     items = list(
         _iter_text_source_items(source_dict, int(page_num), pdf_sha256, requested)
     )
+    markup_spans = _markup_text_spans(page, opts)
+    markup_item_ids = {
+        item["source_item_id"] for item in items
+        if markup_spans and (item.get("block_index"), item.get("line_index"),
+                             item.get("span_index")) in markup_spans
+    }
+    # Read by the deliverers below when they run, so each item lands in its group.
+    delivery_group = parent_group
     _cache_canonical_text_metadata(
         opts,
         items,
@@ -11598,7 +11710,7 @@ def _render_canonical_text_items(
             item,
             attempted,
             state,
-            text_group=parent_group,
+            text_group=delivery_group,
             page_h=page_h,
             scale=scale,
             **source_arguments,
@@ -11618,9 +11730,9 @@ def _render_canonical_text_items(
             )
             source_3d_character_dict = source_character_dict
         delivered = _deliver_text_item_native(item, attempted, state,
-            text_group=parent_group, page_h=page_h, scale=scale)
+            text_group=delivery_group, page_h=page_h, scale=scale)
         return _bind_native_source_layout(item, delivered, source_character_dict,
-            opts=opts, scale=scale, doc=fc_doc, group=parent_group,
+            opts=opts, scale=scale, doc=fc_doc, group=delivery_group,
             source_page_quad=source_page_quad)
 
     deliverers = {
@@ -11636,7 +11748,7 @@ def _render_canonical_text_items(
             page_w=page_w,
             scale=scale,
             fc_doc=fc_doc,
-            parent_group=parent_group,
+            parent_group=delivery_group,
             render_cache=svg_render_cache,
             source_page_quad=source_page_quad,
         ),
@@ -11649,7 +11761,7 @@ def _render_canonical_text_items(
             page_w=page_w,
             scale=scale,
             fc_doc=fc_doc,
-            parent_group=parent_group,
+            parent_group=delivery_group,
             render_cache=svg_render_cache,
             source_page_quad=source_page_quad,
         ),
@@ -11661,7 +11773,7 @@ def _render_canonical_text_items(
             page_h=page_h,
             scale=scale,
             fc_doc=fc_doc,
-            parent_group=parent_group,
+            parent_group=delivery_group,
         ),
     }
 
@@ -11713,6 +11825,10 @@ def _render_canonical_text_items(
                 ),
                 total_units=total_units,
             )
+        delivery_group = (markup_parent()
+                          if markup_parent is not None
+                          and item["source_item_id"] in markup_item_ids
+                          else parent_group)
         result = _run_text_item_fallback_ladder(item, requested, deliverers, opts)
         source_item_id = str(result["source_item_id"])
         if result.get("outcome") == "degraded" or result.get(
@@ -11794,6 +11910,8 @@ def _render_canonical_text_items(
         # is what would make the loss invisible.
         "source_item_count": len(delivered_source_ids),
         "source_item_ids": delivered_source_ids,
+        # Of those, the items a PDF markup painted.
+        "markup_source_item_count": len(markup_item_ids),
         "font_rendered": any(value in {"text", "labels", "3d_text"} for value in final_types),
         "examples": [],
         "attempts": results,
@@ -12185,7 +12303,8 @@ def _embedded_image_manifest_sha256(
 
 def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                                       page_h: float, opts: ImportOptions,
-                                      scale: float, parent, fc_doc) -> int:
+                                      scale: float, parent, fc_doc,
+                                      markup_parent=None) -> int:
     """Place verified ImagePlanes for the page's embedded image instances.
 
     Hybrid dedupe (R-C): instead of one full-page ``get_pixmap`` underlay
@@ -12205,8 +12324,12 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
         _warn(f"Page {page_num}: embedded image inventory failed: {exc}")
         return 0
     masked_xrefs = {r["xref"] for r in infos if r.get("has-mask") and r.get("xref")}
+    # Pictures a PDF markup (a stamp, say) painted, by position in ``infos``.
+    image_markups = _markups.markup_image_infos(page, infos, xrefs=True)
+    markup_infos = set(image_markups.indices)
     instances = []
-    for info in infos:
+    markup_instances = set()
+    for info_index, info in enumerate(infos):
         bbox = info.get("bbox")
         if not bbox:
             continue
@@ -12217,6 +12340,11 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
         if isinstance(image_digest, (bytes, bytearray)):
             image_digest = bytes(image_digest).hex()
         instances.append((rect, int(info.get("xref") or 0), str(image_digest)))
+        if info_index in markup_infos:
+            markup_instances.add(len(instances))  # 1-based, as idx below
+    opts._markup_pictures = {"found": len(markup_instances), "placed": 0}
+    if markup_parent is None:
+        markup_instances = set()
     if not instances:
         return 0
 
@@ -12251,6 +12379,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
             len(instances) > DENSE_EMBEDDED_IMAGE_INSTANCE_THRESHOLD
             and not patches_include_page_ink
         ):
+            # One dense composite holds every picture, a markup's included.
             profile = getattr(opts, "_active_page_profile", {}) or {}
             _emit_progress(
                 opts,
@@ -12441,6 +12570,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                 total_units=total_units,
             )
             ip = None
+            target_group = markup_parent() if idx in markup_instances else img_group
             try:
                 dpi = _adaptive_patch_dpi(page, opts, rect)
                 zoom = dpi / 72.0
@@ -12524,8 +12654,10 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                     ip.PDFOpaqueImageSourceJSON = json.dumps(image_plan, sort_keys=True)
                 _annotate_text_host_object(
                     ip, "p%d:img%d" % (int(page_num), idx), "raster")
-                img_group.addObject(ip)
+                target_group.addObject(ip)
                 placed += 1
+                if idx in markup_instances:
+                    opts._markup_pictures["placed"] += 1
                 if xref in masked_xrefs:
                     # Its display-only overlay is decided once the page's
                     # native paint exists. Queueing it never fails this plane.
@@ -12540,7 +12672,7 @@ def _import_embedded_images_as_planes(pdf_doc, page, page_num: int,
                 )
                 if ip is not None:
                     try:
-                        _remove_owned_text_objects(fc_doc, img_group, [ip])
+                        _remove_owned_text_objects(fc_doc, target_group, [ip])
                     except Exception:
                         pass
         if placed:
@@ -13393,6 +13525,9 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
         raise ValueError(f"Page {page_num} out of range 1..{len(pdf_doc)}")
 
     opts._provenance_page = int(page_num)
+    # Markup text spans are measured per page; never reuse another page's.
+    opts._markup_text = None
+    opts._markup_pictures = None
     page_existing_object_names = {obj.Name for obj in getattr(fc_doc, "Objects", ())}
 
     page = pdf_doc.load_page(page_num - 1)
@@ -13471,6 +13606,12 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
     # What happened to each clipped fill rides on this list object only. The
     # raster-overlay and hatch filters below rebuild plain lists; read it now.
     page_clip_fill_issues = clip_fill_issues(drawings)
+    # Rows PDF markups (annotations) painted carry MARKUP_KEY; the paint order
+    # set is kept because the display passes below re-read the page.
+    page_drawing_markups = drawing_markups(drawings)
+    markup_paint_orders = frozenset(
+        row.get("seqno") for row in drawings
+        if row.get(_markups.MARKUP_KEY) and row.get("type") in ("f", "s", "fs"))
     n_drawings = len(drawings)
     if not getattr(opts, "_active_page_profile", None):
         opts._active_page_profile = _page_complexity_profile(drawings, n_images, None)
@@ -13521,9 +13662,23 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
 
     color_groups: Dict[Tuple[float, float, float], object] = {}
     layer_groups: Dict[str, object] = {}
+    # PDF markups get their own group in every grouping choice except "none",
+    # which keeps meaning no sub-groups: there they stay where they always were.
+    # Sub-groups need the page group (_make_group cannot add to the document).
+    group_markups = opts.layer_mode != "none" and top_group is not None
+    markup_groups: Dict[str, object] = {}
 
-    def _parent_for(stroke_rgb, layer_name):
+    def _markup_parent():
+        if "group" not in markup_groups:
+            group = _make_group(top_group or fc_doc, "PDF_MARKUPS", fc_doc)
+            group.Label = _markups.MARKUP_LAYER
+            markup_groups["group"] = group
+        return markup_groups["group"]
+
+    def _parent_for(stroke_rgb, layer_name, markup=False):
         parent = top_group or fc_doc
+        if markup and group_markups:
+            return _markup_parent()
         if use_ocg and layer_name:
             if layer_name not in layer_groups:
                 layer_groups[layer_name] = _make_group(parent, f"Layer_{layer_name}", fc_doc)
@@ -13711,6 +13866,10 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                 f"{opts.text_mode} text representation"
             )
         else:
+            _record_page_markups(
+                opts, page, page_num, grouped=group_markups,
+                drawing_match=page_drawing_markups, drawing_items=0, text_items=0,
+                drawings_in_page_raster=True)
             if progress:
                 progress.setValue(100)
                 progress.close()
@@ -14130,7 +14289,8 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
 
         # Bounds cannot distinguish background paint from a border, diagonal,
         # or large filled feature. Preserve every visible source drawing here.
-        parent = _parent_for(stroke_rgb or fill_rgb, layer_name)
+        parent = _parent_for(stroke_rgb or fill_rgb, layer_name,
+                             bool(path_group.get(_markups.MARKUP_KEY)))
 
         if "bcs_clipped_stroke_polygon" in path_group:
             obj_count += _add_clipped_stroke(
@@ -14865,6 +15025,7 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             opts=opts,
             pdf_sha256=pdf_sha256,
             raw_tdict=raw_tdict,
+            markup_parent=_markup_parent if group_markups else None,
         )
         if int(text_entity_info.get("source_item_count", 0) or 0) <= 0:
             requested = _normalize_requested_text_type(str(opts.text_mode or ""))
@@ -14989,7 +15150,9 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
     # ── Build hatch group (if group mode) ──
     if hatch_drawings and opts.hatch_mode == "group":
         try:
-            hatch_group = _make_group(top_group or fc_doc, "Hatching", fc_doc)
+            # Hatch-like rows a PDF markup painted keep the hidden Hatching
+            # treatment, in a Hatching group inside PDF MARKUPS.
+            hatch_groups = {False: _make_group(top_group or fc_doc, "Hatching", fc_doc)}
             for _pg_idx, path_group in enumerate(hatch_drawings):
                 if path_group.get("type") == "tiling":
                     obj_count += _add_tiling_pattern(
@@ -14999,6 +15162,10 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                 items = path_group.get("items", [])
                 if not items:
                     continue
+                markup_hatch = bool(group_markups and path_group.get(_markups.MARKUP_KEY))
+                if markup_hatch not in hatch_groups:
+                    hatch_groups[markup_hatch] = _make_group(_markup_parent(), "Hatching", fc_doc)
+                hatch_group = hatch_groups[markup_hatch]
                 stroke = path_group.get("color") or path_group.get("stroke")
                 stroke_rgb = _composite_alpha(_optional_color(stroke), path_group.get("stroke_opacity"))
                 if "bcs_clipped_stroke_polygon" in path_group:
@@ -15053,11 +15220,12 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                     except (RuntimeError, ValueError, TypeError):
                         pass
             # Default hatching to hidden
-            try:
-                if hasattr(hatch_group, "ViewObject"):
-                    hatch_group.ViewObject.Visibility = False
-            except (AttributeError, RuntimeError):
-                pass
+            for hatch_group in hatch_groups.values():
+                try:
+                    if hasattr(hatch_group, "ViewObject"):
+                        hatch_group.ViewObject.Visibility = False
+                except (AttributeError, RuntimeError):
+                    pass
             if opts.verbose:
                 _msg(f"Page {page_num}: {len(hatch_drawings)} hatch lines → "
                      f"Hatching group (hidden)")
@@ -15069,7 +15237,8 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
         try:
             obj_count += _import_embedded_images_as_planes(
                 pdf_doc, page, page_num, page_h, opts, scale,
-                top_group or fc_doc, fc_doc)
+                top_group or fc_doc, fc_doc,
+                markup_parent=_markup_parent if group_markups else None)
         except ImportCancelled:
             raise
         except (RuntimeError, OSError, ValueError, TypeError, AttributeError) as e:
@@ -15118,6 +15287,12 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
         ) + image_displays
         opts._report_extra = report_extra
 
+    def _display_parent(source_paint_order):
+        """A display-only overlay of a PDF markup sits in PDF MARKUPS with its source."""
+        if group_markups and source_paint_order in markup_paint_orders:
+            return _markup_parent()
+        return top_group or fc_doc
+
     # Final source annotation paints belong above earlier native text. Their
     # display depth is independent of the preserved source-plane geometry.
     if not placed_full_page_raster_background and drawings:
@@ -15130,6 +15305,7 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             doc=fc_doc, parent=top_group or fc_doc,
             objects=[obj for obj in fc_doc.Objects if obj.Name not in page_existing_object_names],
             mapper=lambda point: _to_fc(point, page_h, opts, scale), scale=scale,
+            parent_for=_display_parent,
         )
         opts._final_source_paint_displays = list(getattr(opts, "_final_source_paint_displays", [])) + late_paint
 
@@ -15150,6 +15326,7 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             asset_dir=_raster_asset_dir(), fitz=fitz,
             remaining_pixels=max(0, 64_000_000-int(getattr(opts, "_nontext_composite_pixels", 0))),
             undelivered=pictures_not_delivered,
+            parent_for=_display_parent,
         )
         for picture in pictures_not_delivered:
             _record_degraded_picture_item(opts, picture)
@@ -15189,6 +15366,13 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             source_sha256=str(getattr(opts, "_pdf_sha256", "") or _pdf_file_sha256(pdf_path)),
             corners=[(0., 0., 0.), (page_w * scale, 0., 0.),
                      (page_w * scale, page_h * scale, 0.), (0., page_h * scale, 0.)])
+
+    _record_page_markups(
+        opts, page, page_num, grouped=group_markups,
+        drawing_match=page_drawing_markups,
+        drawing_items=0 if placed_full_page_raster_background else len(markup_paint_orders),
+        text_items=int((text_entity_info or {}).get("markup_source_item_count", 0) or 0),
+        drawings_in_page_raster=placed_full_page_raster_background)
 
     # ── Final cleanup / placement ──
     _progress_update(96, "Placing objects in document...")

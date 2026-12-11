@@ -561,7 +561,9 @@ class ImportPDFDialog(QtWidgets.QDialog):
             "Page > PDF layers = one sub-group per PDF layer.\n"
             "    A PDF without layers gets no layer sub-groups.\n"
             "Page only = lines go straight into the page group\n"
-            "Text, pictures and hatching keep their own sub-groups in every choice.")
+            "Text, pictures and hatching keep their own sub-groups in every choice.\n"
+            "Markups added in a PDF viewer (clouds, callouts, text boxes, ink,\n"
+            "    stamps) go in a PDF MARKUPS sub-group, except with Page only.")
 
         # ── Page arrangement (workflow — kept) ──
         self.page_arrangement_combo = QtWidgets.QComboBox()

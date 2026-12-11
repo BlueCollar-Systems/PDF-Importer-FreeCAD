@@ -3519,14 +3519,16 @@ def _apply_style(
                     winding_fill = bool(getattr(obj, "PDFWindingRuleFillJSON", ""))
                     visual_fill = bool(getattr(obj, "PDFVisualFillJSON", ""))
                     clipped_stroke = getattr(obj, "PDFStrokeClipBoundsPt", None)
-                    if winding_fill or visual_fill or clipped_stroke or proof.get("policy") in {
+                    tiling_pattern = hasattr(obj, "PDFPatternPaintOrder")
+                    if tiling_pattern or winding_fill or visual_fill or clipped_stroke or proof.get("policy") in {
                             "close_connected_pdf_fill", "retain_exact_closed_pdf_fill"}:
                         # This face boundary is fill only; any genuine source
                         # stroke is a separate styled object, including caps.
                         # Persisted provenance also applies this on GUI reopen.
                         # A winding-rule fill's cell edges and a polygonal
                         # fill's polygon edges are never a stroke.
-                        display_kind = ("winding-rule fill" if winding_fill
+                        display_kind = ("tiling pattern" if tiling_pattern
+                                        else "winding-rule fill" if winding_fill
                                         else "polygonal winding fill" if visual_fill
                                         else "clipped stroke" if clipped_stroke
                                         else "implicit fill" if proof["policy"] == "close_connected_pdf_fill"
@@ -13257,6 +13259,64 @@ def _add_clipped_stroke(row, fc_doc, parent, opts, page_num, page_h, scale, colo
     return int(obj is not None)
 
 
+def _add_tiling_pattern(row, fc_doc, parent_for, opts, page_num, page_h, scale):
+    """Place the repeated, clipped ink as editable coplanar Part faces."""
+    try:
+        from .PDFTilingPatterns import vector_regions
+    except ImportError:
+        from PDFTilingPatterns import vector_regions
+    created = []
+    try:
+        by_color = {}
+        want_faces = opts.hatch_to_faces or opts.make_faces
+        for rgb, rings in vector_regions(row["tile"], row["sheet"]):
+            wires = []
+            for ring in rings:
+                # Boolean clipping at a tangent can produce successive vertices
+                # closer than OpenCascade's linear confusion (1e-7 mm).
+                points = []
+                for pt in ring:
+                    point = _to_fc(pt, page_h, opts, scale)
+                    if not points or _len2d(points[-1], point) > 1e-7:
+                        points.append(point)
+                if len(points) > 1 and _len2d(points[-1], points[0]) <= 1e-7:
+                    points.pop()
+                if len(points) < 3:
+                    continue
+                wires.append(Part.makePolygon(points + points[:1]))
+            if not wires:
+                continue
+            if want_faces:
+                shape = Part.makeFace(wires, "Part::FaceMakerBullseye")
+                if shape.isNull() or not shape.Faces:
+                    raise ValueError("pattern contours did not form faces")
+            else:
+                shape = Part.makeCompound(wires)
+            by_color.setdefault(rgb, []).append(shape)
+        for color, shapes in by_color.items():
+            obj = fc_doc.addObject("Part::Feature", "PDF_TilingPattern")
+            created.append(obj)
+            obj.Shape = Part.makeCompound(shapes)
+            obj.addProperty("App::PropertyInteger", "PDFPatternPaintOrder", "PDF Source")
+            obj.PDFPatternPaintOrder = row["seqno"]
+            obj.Label = "PDF tiling pattern %d" % row["seqno"]
+            _apply_style(obj, None if want_faces else color, color if want_faces else None,
+                         None, None, opts)
+            group = parent_for(color, row["layer"])
+            if group is not fc_doc:
+                group.addObject(obj)
+    except (ArithmeticError, AttributeError, ImportError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        for obj in created:
+            fc_doc.removeObject(obj.Name)
+        _record_degraded_geometry_item(opts, {
+            "page_number": page_num, "source_paint_order": row["seqno"],
+            "kind": "tiling pattern", "reason": str(exc), "delivered": "skipped",
+            "created_entity_ids": [], "parts_failed": 1,
+        })
+        return 0
+    return len(created)
+
+
 def _page_visual_inventory(page, import_mode: str):
     """Read vector/image inventory only when the requested strategy needs it."""
     if str(import_mode or "").strip().lower() == "raster":
@@ -14016,6 +14076,14 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                 "geometry",
             )
 
+        if path_group.get("type") == "tiling":
+            if opts.hatch_mode == "group":
+                hatch_drawings.append(path_group)
+            elif opts.hatch_mode != "skip":
+                obj_count += _add_tiling_pattern(
+                    path_group, fc_doc,
+                    _parent_for, opts, page_num, page_h, scale)
+            continue
         items = path_group.get("items", [])
         if not items:
             continue
@@ -14923,6 +14991,11 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
         try:
             hatch_group = _make_group(top_group or fc_doc, "Hatching", fc_doc)
             for _pg_idx, path_group in enumerate(hatch_drawings):
+                if path_group.get("type") == "tiling":
+                    obj_count += _add_tiling_pattern(
+                        path_group, fc_doc,
+                        lambda color, layer: hatch_group, opts, page_num, page_h, scale)
+                    continue
                 items = path_group.get("items", [])
                 if not items:
                     continue

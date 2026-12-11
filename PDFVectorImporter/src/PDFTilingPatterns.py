@@ -1,0 +1,259 @@
+"""Recover vector ink from PDF tiling patterns using MuPDF's actual tile callbacks.
+
+The ordinary drawing list contains one *definition-space* copy of the tile.
+Its coordinates alone give neither the repetition lattice nor the painted area.
+"""
+from __future__ import annotations
+
+import math
+
+
+def _has_patterns(page):
+    doc = page.parent
+    if not doc.is_pdf:
+        return False
+    refs = [page.xref] + [entry[0] for entry in page.get_xobjects()]
+    seen = set()
+    while refs:
+        ref = refs.pop()
+        if not ref or ref in seen:
+            continue
+        seen.add(ref)
+        if doc.xref_get_key(ref, "Resources/Pattern")[0] != "null":
+            return True
+        parent_type, parent = doc.xref_get_key(ref, "Parent")
+        if parent_type == "xref":
+            refs.append(int(parent.split()[0]))
+    return False
+
+
+def _tile_ranges(page, fitz):
+    api = fitz.mupdf
+
+    class Tiles(api.FzDevice2):
+        def count(self, *args):
+            self.order += 1
+
+        fill_path = stroke_path = fill_text = stroke_text = ignore_text = count
+        fill_shade = fill_image = fill_image_mask = count
+
+        def begin_tile(self, ctx, area, view, xstep, ystep, ctm, *identifiers):
+            if self.depth == 0:
+                self.tiles.append(dict(
+                    start=self.order, area=(area.x0, area.y0, area.x1, area.y1),
+                    view=(view.x0, view.y0, view.x1, view.y1), step=(xstep, ystep),
+                    matrix=tuple(getattr(ctm, key) for key in "abcdef"),
+                ))
+            else:
+                self.tiles[-1]["error"] = "nested tiling patterns"
+            self.depth += 1
+            return 0  # Always observe the definition, even for a reused pattern.
+
+        def end_tile(self, *args):
+            self.depth -= 1
+            if self.depth == 0:
+                self.tiles[-1]["end"] = self.order
+
+    device = Tiles()
+    device.tiles, device.order, device.depth = [], 0, 0
+    for name in ("fill_path stroke_path fill_text stroke_text ignore_text fill_shade "
+                 "fill_image fill_image_mask begin_tile end_tile").split():
+        getattr(device, "use_virtual_" + name)()
+    try:
+        api.fz_run_page(page.this, device, api.FzMatrix(*page.derotation_matrix), api.FzCookie())
+    finally:
+        api.fz_close_device(device)
+    if device.depth or device.order != len(page.get_bboxlog()):
+        raise ValueError("source paint order could not be verified")
+    return device.tiles
+
+
+def split_tiles(page, rows, fitz):
+    """Separate definition art from ordinary paths before applying page clipping."""
+    if not _has_patterns(page):
+        return rows, []
+    tiles = _tile_ranges(page, fitz)
+    if not tiles:
+        return rows, []
+    sheet = page.rect * page.derotation_matrix
+    stack, regular, markers = [], [], []
+    for tile in tiles:
+        tile["paints"] = []
+        tile["covers"] = []
+    completed = []
+    index = 0
+    for row in rows:
+        level = row.get("level", 0)
+        stack = [r for r in stack if r["level"] < level]
+        if row["type"] in ("clip", "group"):
+            stack.append(row)
+        seq = row.get("seqno")
+        if seq is not None:
+            while index < len(tiles) and seq >= tiles[index]["end"]:
+                if tiles[index].get("scope"):
+                    completed.append(tiles[index])
+                index += 1
+            if index < len(tiles) and tiles[index]["start"] <= seq:
+                tile = tiles[index]
+                if not tile["paints"]:
+                    tile["scope"] = list(stack)
+                elif tile["scope"] != stack:
+                    tile["error"] = "variable clipping inside a pattern cell"
+                tile["paints"].append(row)
+                continue
+            if row.get("fill") is not None and row.get("fill_opacity") == 1 and not row.get("layer"):
+                for tile in completed:
+                    region = next((s["scissor"] for s in reversed(tile["scope"]) if s.get("scissor")), sheet)
+                    if region.intersects(row["rect"]):
+                        tile["covers"].append((row, tuple(stack)))
+        regular.append(row)
+    for tile in tiles:
+        paints = tile["paints"]
+        scopes = tile.get("scope", [])
+        if (sum(len(r["type"]) for r in paints) != tile["end"] - tile["start"] or
+                not paints or any(r["type"] not in ("s", "f", "fs") for r in paints)):
+            tile["error"] = "pattern contains non-path paint"
+        markers.append(dict(type="tiling", seqno=tile["start"], tile=tile, items=[], sheet=sheet,
+                            layer=paints[0].get("layer") if paints else None,
+                            rect=next((r["scissor"] for r in reversed(scopes) if r.get("scissor")), sheet)))
+    return regular, markers
+
+
+def _qt():
+    try:
+        from PySide import QtCore, QtGui
+    except ImportError:
+        from PySide6 import QtCore, QtGui
+    return QtCore, QtGui
+
+
+def _path(row, qt, gui):
+    path = gui.QPainterPath()
+    path.setFillRule(qt.Qt.OddEvenFill if row.get("even_odd") else qt.Qt.WindingFill)
+    last = None
+    for op, *args in row["items"]:
+        if op in ("re", "qu"):
+            if op == "re":
+                r = args[0]
+                pts = [r.tl, r.bl, r.br, r.tr]  # positive PDF orientation, y points down
+                if len(args) > 1 and args[1] < 0:
+                    pts.reverse()
+            else:
+                q = args[0]
+                pts = [q.ul, q.ll, q.lr, q.ur]
+            path.moveTo(*pts[0])
+            for pt in pts[1:]:
+                path.lineTo(*pt)
+            path.closeSubpath()
+            last = None
+        elif op in ("l", "c"):
+            if last != args[0]:
+                path.moveTo(*args[0])
+            if op == "l":
+                path.lineTo(*args[1])
+            else:
+                path.cubicTo(*args[1], *args[2], *args[3])
+            last = args[-1]
+        else:
+            raise ValueError("unsupported pattern path operator " + str(op))
+    if row.get("closePath"):
+        path.closeSubpath()
+    return path
+
+
+def _cell_paints(tile, qt, gui):
+    a, b, c, d, e, f = tile["matrix"]
+    box = gui.QPainterPath()
+    x0, y0, x1, y1 = tile["view"]
+    box.addRect(qt.QRectF(x0, y0, x1-x0, y1-y0))
+    box = gui.QTransform(a, b, c, d, e, f).map(box)
+    paints = []
+    for row in tile["paints"]:
+        path = _path(row, qt, gui)
+        if "f" in row["type"]:
+            if row.get("fill_opacity") != 1:
+                raise ValueError("translucent pattern fill")
+            paints.append((row["fill"], path.intersected(box)))
+        if "s" in row["type"]:
+            if row.get("stroke_opacity") != 1 or row.get("dashes") != "[] 0":
+                raise ValueError("translucent or dashed pattern pen")
+            if (not math.isclose(a*a+b*b, c*c+d*d, rel_tol=1e-5) or
+                    abs(a*c+b*d) > 1e-5 * (a*a+b*b)):
+                raise ValueError("nonuniform pattern pen transform")
+            stroker = gui.QPainterPathStroker()
+            stroker.setWidth(row["width"])
+            caps = row["lineCap"]
+            if len(set(caps)) != 1 or row["width"] <= 0:
+                raise ValueError("mixed or hairline pattern pen")
+            stroker.setCapStyle((qt.Qt.FlatCap, qt.Qt.RoundCap, qt.Qt.SquareCap)[caps[0]])
+            stroker.setJoinStyle((qt.Qt.MiterJoin, qt.Qt.RoundJoin, qt.Qt.BevelJoin)[int(row["lineJoin"])])
+            paints.append((row["color"], stroker.createStroke(path).intersected(box)))
+    # Remove ink concealed by later colors in this cell. Coplanar CAD faces
+    # may otherwise fight for the same pixel after reopening the document.
+    combined = []
+    for color, ink in paints:
+        if combined and combined[-1][0] == color:
+            combined[-1] = (color, combined[-1][1].united(ink))
+        else:
+            combined.append((color, ink))
+    visible, cover = [], gui.QPainterPath()
+    for color, ink in reversed(combined):
+        part = ink.subtracted(cover) if not cover.isEmpty() else ink
+        if not part.isEmpty():
+            visible.append((color, part))
+        cover = cover.united(ink)
+    return visible
+
+
+def _indices(lo, hi, first, last, step):
+    if step == 0:
+        raise ValueError("zero tile step")
+    left, right = sorted(((lo-last)/step, (hi-first)/step))
+    return range(math.ceil(left), math.floor(right)+1)
+
+
+def vector_regions(tile, page_bounds):
+    """Yield color and clipped contour sets (one tile at a time), in PDF points."""
+    if tile.get("error"):
+        raise ValueError(tile["error"])
+    qt, gui = _qt()
+    clip = gui.QPainterPath()
+    clip.addRect(qt.QRectF(page_bounds.x0, page_bounds.y0, page_bounds.width, page_bounds.height))
+    for scope in tile["scope"]:
+        if scope["type"] == "clip":
+            clip = clip.intersected(_path(scope, qt, gui))
+        elif scope.get("opacity", 1) != 1 or scope.get("blendmode", "Normal") != "Normal":
+            raise ValueError("pattern transparency group")
+    for other, scope in tile["covers"]:
+        if any(r["type"] == "group" and
+               (r.get("opacity", 1) != 1 or r.get("blendmode", "Normal") != "Normal") for r in scope):
+            continue
+        cover = _path(other, qt, gui)
+        for row in scope:
+            if row["type"] == "clip":
+                cover = cover.intersected(_path(row, qt, gui))
+        clip = clip.subtracted(cover)
+    a, b, c, d, _, _ = tile["matrix"]
+    u, v = tile["step"]
+    area, view = tile["area"], tile["view"]
+    cols = _indices(area[0], area[2], view[0], view[2], u)
+    rows = _indices(area[1], area[3], view[1], view[3], v)
+    if len(rows)*len(cols)*sum(len(p["items"]) for p in tile["paints"]) > 1500000:
+        raise ValueError("pattern exceeds the editable geometry budget")
+    cell = _cell_paints(tile, qt, gui)
+    for y in rows:
+        for x in cols:
+            for color, ink in cell:
+                placed = ink.translated(a*x*u+c*y*v, b*x*u+d*y*v)
+                if not placed.boundingRect().intersects(clip.boundingRect()):
+                    continue
+                loops = placed.intersected(clip).toSubpathPolygons()
+                rings = []
+                for loop in loops:
+                    pts = [(p.x(), p.y()) for p in loop]
+                    if pts and pts[0] == pts[-1]:
+                        pts.pop()
+                    if len(set(pts)) >= 3:
+                        rings.append(pts)
+                if rings:
+                    yield color, rings

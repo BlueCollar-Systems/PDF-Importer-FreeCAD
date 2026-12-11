@@ -137,6 +137,15 @@ def page_drawings(page, fitz, warn):
         if "unexpected keyword argument 'extended'" not in str(exc):
             raise
         return get_clip_aware_drawings(page)
+    try:
+        from .PDFTilingPatterns import split_tiles
+    except ImportError:
+        from PDFTilingPatterns import split_tiles
+    markers = []
+    try:
+        rows, markers = split_tiles(page, rows, fitz)
+    except (AttributeError, TypeError, RuntimeError, ValueError) as exc:
+        warn(f"Could not resolve tiling patterns on page {page.number + 1}: {exc}")
     rows = page_visible_drawings(page, rows)
     try:
         candidates = _candidates(rows, tuple(page.rect * page.derotation_matrix))
@@ -160,4 +169,8 @@ def page_drawings(page, fitz, warn):
             if row is not None:
                 clipped.append(row)
         rows = clipped
-    return resolve_covered_clip_fills(rows, rows_from_page=True)
+    result = resolve_covered_clip_fills(rows, rows_from_page=True)
+    if markers:
+        result.extend(markers)
+        result.sort(key=lambda row: row.get("seqno", -1))
+    return result

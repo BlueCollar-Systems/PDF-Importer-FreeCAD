@@ -106,7 +106,7 @@ def _masked_page(monkeypatch, tmp_path, display):
 
     planes = []
 
-    def place_one_masked_plane(_pdf, _page, _num, _h, opts, _scale, _parent, document):
+    def place_one_masked_plane(_pdf, _page, _num, _h, opts, _scale, _parent, document, **_kwargs):
         plane = document.addObject("Image::ImagePlane", "PDF_Image_p1_i1")
         planes.append(plane.Name)
         opts._pending_masked_images.append((plane.Name, 7, (20.0, 20.0, 80.0, 80.0), 72))

@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from collections import Counter, deque
 import re
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Any, List, NamedTuple, Optional, Sequence, Tuple
 
 from .primitives import (
     NormalizedText,
@@ -329,11 +329,14 @@ def extract_page(
 
     primitives = []
     preserve_edge_ids = set()
-    from .drawing_clips import get_clip_aware_drawings, resolve_covered_clip_fills
+    from .drawing_clips import drawing_markups, get_clip_aware_drawings, resolve_covered_clip_fills
+    from .markup_annotations import MARKUP_KEY, MARKUP_LAYER
 
     if drawings is None:
         drawings = get_clip_aware_drawings(page)
+        drawing_markup_match = drawing_markups(drawings)
     else:
+        drawing_markup_match = drawing_markups(drawings)
         drawings = resolve_covered_clip_fills(drawings)
 
     for path_group in drawings:
@@ -352,7 +355,9 @@ def extract_page(
             width = None
         dashes, dash_phase = _parse_dashes(path_group.get("dashes"))
         close_path = path_group.get("closePath", False)
-        layer_name = path_group.get("oc") or path_group.get("layer")
+        # A PDF markup (annotation) goes on its own layer whatever OCG it names.
+        layer_name = (MARKUP_LAYER if path_group.get(MARKUP_KEY)
+                      else path_group.get("oc") or path_group.get("layer"))
         clip_fill_group = (
             path_group.get("bcs_clip_fill_group_id")
             if path_group.get("bcs_compound_clip_fill") else None
@@ -544,6 +549,7 @@ def extract_page(
         )
         primitives = non_candidates + arc_candidates
 
+    text_markups: dict = {}
     text_items = _extract_text(
         page,
         page_h_pts,
@@ -551,6 +557,7 @@ def extract_page(
         flip_y,
         scale,
         to_model=to_model,
+        markup_out=text_markups,
     )
     layers = _collect_page_layers(primitives)
 
@@ -561,6 +568,15 @@ def extract_page(
         layers=layers, xobject_names=[]
     )
     page_data._source_drawings = drawings
+    # Not a dataclass field, so a page's primitives and text items compare and
+    # print exactly as before. Hosts put the listed text item ids (and every
+    # primitive on MARKUP_LAYER) on their PDF MARKUPS layer.
+    page_data.markups = {
+        "layer": MARKUP_LAYER,
+        "drawing_rows": drawing_markup_match,
+        "text": text_markups.get("match"),
+        "text_item_ids": tuple(text_markups.get("item_ids", ())),
+    }
     from .generic_classifier import classify_text
     from .resolved_scale import resolve_page_scale
 
@@ -946,7 +962,14 @@ def _extract_text(
     page_w=None,
     rotation=0,
     to_model=None,
+    markup_out=None,
 ) -> List[NormalizedText]:
+    """Page text as NormalizedText items.
+
+    When ``markup_out`` (a dict) is given, the ids of items a PDF markup
+    annotation painted go in ``markup_out["item_ids"]`` and the measurement in
+    ``markup_out["match"]``. The items themselves are the same either way.
+    """
     items = []
     if to_model is None:
         raw_page_w = float(page_w if page_w is not None else 0.0)
@@ -961,11 +984,23 @@ def _extract_text(
         )
     try:
         tdict = _raw_text_with_source_quads(page)
+        source_text = _raw_text_with_source_quads
     except (AssertionError, RuntimeError, TypeError, ValueError):
         try:
             tdict = page.get_text("dict")
+            source_text = _dict_text
         except (RuntimeError, TypeError, ValueError):
             return items
+    markup_spans = frozenset()
+    if markup_out is not None:
+        # Measured on the spans exactly as MuPDF gave them, before glyph-code
+        # recovery rewrites any; the twin page gets the same extraction.
+        from .markup_annotations import markup_text_spans
+
+        markup_spans, markup_out["match"] = markup_text_spans(page, tdict, source_text)
+    # Parallel ownership flag per extracted span so stacked-fraction merging
+    # carries ownership onto merged fractions and never fuses base and markup spans.
+    item_owners: Optional[List[bool]] = [] if markup_out is not None else None
     # A font whose PDF Unicode map is unusable delivers spans as raw glyph
     # codes, not characters. Recover them only where this document proves the
     # mapping; an unproven span stays exactly as MuPDF gave it and is reported.
@@ -980,10 +1015,10 @@ def _extract_text(
         font_catalog = None
     glyph_queues = _trace_glyph_queues(page)
 
-    for block in tdict.get("blocks", []):
+    for block_index, block in enumerate(tdict.get("blocks", [])):
         if block.get("type") != 0:
             continue
-        for line in block.get("lines", []):
+        for line_index, line in enumerate(block.get("lines", [])):
             spans = line.get("spans", [])
             if not spans:
                 continue
@@ -1008,7 +1043,7 @@ def _extract_text(
             # CAD PDFs often store a visual "line" as multiple positioned
             # spans; collapsing them into one string at the first-span
             # origin causes alignment drift and label overlap in viewers.
-            for span in spans:
+            for span_index, span in enumerate(spans):
                 text, raw_chars = _span_text_and_chars(span)
                 if text == "":
                     continue
@@ -1085,19 +1120,36 @@ def _extract_text(
                     font_asset=font_asset,
                     font_failure=font_failure,
                 ))
+                if item_owners is not None:
+                    item_owners.append((block_index, line_index, span_index) in markup_spans)
     # Stacked-fraction spans ("7" over "16", or "716" + "/") ARE the
     # dimension value 7/16 on fabrication drawings; extraction owns this
     # semantic merge (RB-16 cross-host golden, stacked-fraction-extract).
     # Representation modes govern HOW a delivered value renders, never WHAT
     # the value is — the render stage must not alter it further.
-    items = _merge_stacked_fractions(items)
+    merged_owners: Optional[List[bool]] = [] if item_owners is not None else None
+    items = _merge_stacked_fractions(
+        items,
+        item_owners=item_owners,
+        merged_owners_out=merged_owners,
+    )
     # Text identity is page-local source order (see the id note above). The
     # merger allocates replacement ids from the global counter, so re-index
     # after merging to keep ids deterministic and dense regardless of global
     # counter state or earlier imported documents.
     for index, item in enumerate(items):
         item.id = index + 1
+    if markup_out is not None and merged_owners is not None:
+        markup_out["item_ids"] = [
+            item.id
+            for index, item in enumerate(items)
+            if merged_owners[index]
+        ]
     return items
+
+
+def _dict_text(page):
+    return page.get_text("dict")
 
 
 # ── Stacked-fraction merger ──
@@ -1700,25 +1752,41 @@ def _build_fraction_item(
     )
 
 
-def _merge_stacked_fractions(items: List[NormalizedText]) -> List[NormalizedText]:
+def _merge_stacked_fractions(
+    items: List[NormalizedText],
+    *,
+    item_owners: Optional[Sequence[Any]] = None,
+    merged_owners_out: Optional[List[Any]] = None,
+) -> List[NormalizedText]:
     """Merge only fractions with complete, unambiguous source placement truth.
 
     Recognition is performed in the slash's font-relative baseline/normal
-    frame.  A replacement is published only when every semantic character has
-    exactly one observed character layout and every competing candidate is
-    either absent or a proven equivalent overlay.
+    frame, partitioned by ``(page_number, owner)`` so spans with different
+    ownership (for example page content vs a PDF markup annotation) are never
+    merged together or collapsed as equivalent overlays, and a merged fraction
+    carries the shared owner of its source spans. A replacement is published
+    only when every semantic character has exactly one observed character
+    layout and every competing candidate is either absent or a proven
+    equivalent overlay with the same owner.
     """
+    if item_owners is not None and len(item_owners) != len(items):
+        raise ValueError(
+            f"item_owners length ({len(item_owners)}) must match items length ({len(items)})"
+        )
+    owners: List[Any] = list(item_owners) if item_owners is not None else [None] * len(items)
     if len(items) < 2:
+        if merged_owners_out is not None:
+            merged_owners_out[:] = owners
         return items
 
-    by_page: dict[int, list[int]] = {}
+    by_group: dict[tuple[int, Any], list[int]] = {}
     for index, item in enumerate(items):
-        by_page.setdefault(item.page_number, []).append(index)
+        by_group.setdefault((item.page_number, owners[index]), []).append(index)
 
     merged_indices: set[int] = set()
     replacements: dict[int, NormalizedText] = {}
 
-    for indices in by_page.values():
+    for indices in by_group.values():
         slash_indices = [
             index
             for index in indices
@@ -1778,14 +1846,21 @@ def _merge_stacked_fractions(items: List[NormalizedText]) -> List[NormalizedText
             merged_indices.update(consumed)
 
     if not merged_indices:
+        if merged_owners_out is not None:
+            merged_owners_out[:] = owners
         return items
 
     result: List[NormalizedText] = []
+    result_owners: List[Any] = []
     for index, item in enumerate(items):
         if index not in merged_indices:
             result.append(item)
+            result_owners.append(owners[index])
         elif index in replacements:
             result.append(replacements[index])
+            result_owners.append(owners[index])
+    if merged_owners_out is not None:
+        merged_owners_out[:] = result_owners
     return result
 
 

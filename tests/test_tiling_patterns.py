@@ -4,14 +4,14 @@ fitz = pytest.importorskip("pymupdf")
 from PDFVectorImporter.src.PDFTilingPatterns import split_tiles, vector_regions
 
 
-def sample():
+def sample(art=b"0 0 0 rg 2 0 4 12 re f", step=12):
     doc = fitz.open()
     page = doc.new_page(width=128, height=96)
     resource = int(doc.xref_get_key(page.xref, "Resources")[1].split()[0])
     cell = doc.get_new_xref()
-    doc.update_object(cell, """<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1
-        /BBox [0 0 12 12] /XStep 12 /YStep 12 /Matrix [1 0 0 1 3 4] /Resources <<>> >>""")
-    doc.update_stream(cell, b"0 0 0 rg 2 0 4 12 re f")
+    doc.update_object(cell, f"""<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1
+        /BBox [0 0 12 12] /XStep {step} /YStep 12 /Matrix [1 0 0 1 3 4] /Resources <<>> >>""")
+    doc.update_stream(cell, art)
     doc.xref_set_key(resource, "Pattern", f"<< /Test {cell} 0 R >>")
     paint = doc.get_new_xref()
     doc.update_object(paint, "<<>>")
@@ -35,13 +35,20 @@ def test_tile_definition_is_separate_from_ordinary_paint():
 
 
 @pytest.mark.parametrize("rotation", [0, 90])
-def test_repeated_native_ink_matches_original_with_hole_and_later_cover(rotation):
+@pytest.mark.parametrize("art", [
+    b"0 0 0 rg 2 0 4 12 re f",
+    # A clip in definition space does not intersect the page target until repeated.
+    b"q 2 0 4 12 re W n 0 g 0 0 12 12 re f Q",
+    # Saved clipping paths change between paints. Only the first has a cutout.
+    b"q 2 0 4 12 re 3 4 2 5 re W* n 0 g 0 0 12 12 re f Q 0 g 8 1 2 9 re f",
+])
+def test_repeated_native_ink_matches_original_with_hole_and_later_cover(rotation, art):
     try:
         from PySide import QtCore, QtGui
     except ImportError:
         pytest.importorskip("PySide6")
         from PySide6 import QtCore, QtGui
-    doc = sample()
+    doc = sample(art)
     page = doc[0]
     page.set_rotation(rotation)
     _, markers = split_tiles(page, page.get_drawings(extended=True), fitz)
@@ -66,3 +73,22 @@ def test_repeated_native_ink_matches_original_with_hole_and_later_cover(rotation
             expected = pix.pixel(x, y)[0] < 128
             actual = any(shape.contains(QtCore.QPointF(x + 0.5, y + 0.5)) for shape in outlines)
             assert actual == expected, (rotation, x, y)
+
+
+@pytest.mark.parametrize("shape", [b"10 10 m 90 10 l S", b"10 10 50 40 re S"])
+def test_stroked_pattern_is_never_filled_as_a_solid_or_silently_erased(shape):
+    with sample() as doc:
+        page = doc[0]
+        doc.update_stream(page.get_contents()[0], b"q /Pattern CS /Test SCN 6 w " + shape
+                          + b" Q 0 g 1 1 5 5 re f")
+        regular, markers = split_tiles(page, page.get_drawings(extended=True), fitz)
+        assert len(markers) == 1
+        assert "non-path clip" in markers[0]["tile"]["error"]
+        assert any(row["type"] == "f" for row in regular)
+
+
+def test_overlap_is_reported_instead_of_emitting_competing_faces():
+    with sample(step=5) as doc:
+        page = doc[0]
+        _, markers = split_tiles(page, page.get_drawings(extended=True), fitz)
+        assert "overlapping" in markers[0]["tile"]["error"]

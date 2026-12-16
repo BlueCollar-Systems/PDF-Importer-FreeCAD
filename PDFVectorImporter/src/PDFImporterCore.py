@@ -409,6 +409,18 @@ def _rect_area(obj) -> Optional[float]:
         return None
 
 
+def _sparse_page_needs_raster(drawings, n_images):
+    """A single tile marker can represent thousands of editable hatch faces."""
+    for row in drawings:
+        if row.get("type") == "tiling" and not row["tile"].get("error"):
+            return False
+        # A few live paths without a scanned image are drawings in their
+        # own right. Keep the existing scan-with-frame behavior for images.
+        if not n_images and row.get("type") in ("f", "s", "fs") and row.get("items"):
+            return False
+    return True
+
+
 def _vector_group_stats(drawings: List[dict], page_area: Optional[float] = None) -> Dict[str, float]:
     """Profile coarse vector composition for auto-mode heuristics."""
     total = len(drawings)
@@ -13588,7 +13600,10 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
 
         _flood_reason = ""  # human-readable explanation for the log
 
-        if n_drawings < 5 and n_text_blocks == 0:
+        # A sparse sheet with unresolvable clipping still needs the scanned
+        # fallback, even if a stray outline survived the extraction.
+        if (n_drawings < 5 and n_text_blocks == 0
+                and (page_clip_fill_issues or _sparse_page_needs_raster(drawings, n_images))):
             # Scanned / pure raster page — no usable vector content
             effective_mode = "raster"
             _flood_reason = "scanned/raster page (no usable vector content)"

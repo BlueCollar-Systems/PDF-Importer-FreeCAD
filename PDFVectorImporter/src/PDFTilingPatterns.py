@@ -37,13 +37,38 @@ def _tile_ranges(page, fitz):
         fill_path = stroke_path = fill_text = stroke_text = ignore_text = count
         fill_shade = fill_image = fill_image_mask = count
 
+        def push_scope(self, *args):
+            self.scopes.append(True)
+
+        def pop_scope(self, *args):
+            self.scopes.pop()
+
+        clip_path = begin_group = push_scope
+        pop_clip = end_group = pop_scope
+
+        def unknown_clip(self, *args):
+            if self.depth:
+                self.tiles[-1]["error"] = "mask or non-path clip inside pattern"
+            self.scopes.append(False)
+
+        clip_text = clip_stroke_text = clip_stroke_path = clip_image_mask = begin_mask = unknown_clip
+
         def begin_tile(self, ctx, area, view, xstep, ystep, ctm, *identifiers):
             if self.depth == 0:
                 self.tiles.append(dict(
-                    start=self.order, area=(area.x0, area.y0, area.x1, area.y1),
+                    start=self.order, scope_depth=len(self.scopes),
+                    area=(area.x0, area.y0, area.x1, area.y1),
                     view=(view.x0, view.y0, view.x1, view.y1), step=(xstep, ystep),
                     matrix=tuple(getattr(ctm, key) for key in "abcdef"),
                 ))
+                if not all(self.scopes):
+                    self.tiles[-1]["error"] = "pattern uses a mask or non-path clip"
+                elif (abs(xstep) < view.x1 - view.x0 or abs(ystep) < view.y1 - view.y0):
+                    self.tiles[-1]["error"] = "overlapping pattern cells"
+                elif (ctm.a * ctm.d == ctm.b * ctm.c or not all(
+                        math.isfinite(v) for key in ("matrix", "step", "view", "area")
+                        for v in self.tiles[-1][key])):
+                    self.tiles[-1]["error"] = "invalid pattern transform"
             else:
                 self.tiles[-1]["error"] = "nested tiling patterns"
             self.depth += 1
@@ -55,15 +80,17 @@ def _tile_ranges(page, fitz):
                 self.tiles[-1]["end"] = self.order
 
     device = Tiles()
-    device.tiles, device.order, device.depth = [], 0, 0
+    device.tiles, device.order, device.depth, device.scopes = [], 0, 0, []
     for name in ("fill_path stroke_path fill_text stroke_text ignore_text fill_shade "
-                 "fill_image fill_image_mask begin_tile end_tile").split():
+                 "fill_image fill_image_mask begin_tile end_tile clip_path pop_clip "
+                 "clip_text clip_stroke_text clip_stroke_path clip_image_mask begin_mask "
+                 "begin_group end_group").split():
         getattr(device, "use_virtual_" + name)()
     try:
         api.fz_run_page(page.this, device, api.FzMatrix(*page.derotation_matrix), api.FzCookie())
     finally:
         api.fz_close_device(device)
-    if device.depth or device.order != len(page.get_bboxlog()):
+    if device.depth or device.scopes or device.order != len(page.get_bboxlog()):
         raise ValueError("source paint order could not be verified")
     return device.tiles
 
@@ -95,11 +122,15 @@ def split_tiles(page, rows, fitz):
                 index += 1
             if index < len(tiles) and tiles[index]["start"] <= seq:
                 tile = tiles[index]
+                # Scopes active at begin_tile belong to the sheet. Later clips
+                # move with each copy of the cell and can change between paints.
+                depth = tile["scope_depth"]
+                outer, local = stack[:depth], stack[depth:]
                 if not tile["paints"]:
-                    tile["scope"] = list(stack)
-                elif tile["scope"] != stack:
-                    tile["error"] = "variable clipping inside a pattern cell"
-                tile["paints"].append(row)
+                    tile["scope"] = outer
+                if len(stack) != level or depth > level or outer != tile["scope"]:
+                    tile["error"] = "unverified clipping scope in pattern"
+                tile["paints"].append(dict(row, cell_scope=local))
                 continue
             if row.get("fill") is not None and row.get("fill_opacity") == 1 and not row.get("layer"):
                 for tile in completed:
@@ -169,11 +200,17 @@ def _cell_paints(tile, qt, gui):
     box = gui.QTransform(a, b, c, d, e, f).map(box)
     paints = []
     for row in tile["paints"]:
+        window = box
+        for scope in row["cell_scope"]:
+            if scope["type"] == "clip":
+                window = window.intersected(_path(scope, qt, gui))
+            elif scope.get("opacity", 1) != 1 or scope.get("blendmode", "Normal") != "Normal":
+                raise ValueError("pattern transparency group")
         path = _path(row, qt, gui)
         if "f" in row["type"]:
             if row.get("fill_opacity") != 1:
                 raise ValueError("translucent pattern fill")
-            paints.append((row["fill"], path.intersected(box)))
+            paints.append((row["fill"], path.intersected(window)))
         if "s" in row["type"]:
             if row.get("stroke_opacity") != 1 or row.get("dashes") != "[] 0":
                 raise ValueError("translucent or dashed pattern pen")
@@ -187,7 +224,7 @@ def _cell_paints(tile, qt, gui):
                 raise ValueError("mixed or hairline pattern pen")
             stroker.setCapStyle((qt.Qt.FlatCap, qt.Qt.RoundCap, qt.Qt.SquareCap)[caps[0]])
             stroker.setJoinStyle((qt.Qt.MiterJoin, qt.Qt.RoundJoin, qt.Qt.BevelJoin)[int(row["lineJoin"])])
-            paints.append((row["color"], stroker.createStroke(path).intersected(box)))
+            paints.append((row["color"], stroker.createStroke(path).intersected(window)))
     # Remove ink concealed by later colors in this cell. Coplanar CAD faces
     # may otherwise fight for the same pixel after reopening the document.
     combined = []

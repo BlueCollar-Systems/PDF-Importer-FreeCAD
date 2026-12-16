@@ -34,25 +34,13 @@ def test_tile_definition_is_separate_from_ordinary_paint():
     assert len(marker["tile"]["covers"]) == 1
 
 
-@pytest.mark.parametrize("rotation", [0, 90])
-@pytest.mark.parametrize("art", [
-    b"0 0 0 rg 2 0 4 12 re f",
-    # A clip in definition space does not intersect the page target until repeated.
-    b"q 2 0 4 12 re W n 0 g 0 0 12 12 re f Q",
-    # Saved clipping paths change between paints. Only the first has a cutout.
-    b"q 2 0 4 12 re 3 4 2 5 re W* n 0 g 0 0 12 12 re f Q 0 g 8 1 2 9 re f",
-])
-def test_repeated_native_ink_matches_original_with_hole_and_later_cover(rotation, art):
+def check_ink(page, marker, rotation, stride=3):
     try:
         from PySide import QtCore, QtGui
     except ImportError:
         pytest.importorskip("PySide6")
         from PySide6 import QtCore, QtGui
-    doc = sample(art)
-    page = doc[0]
-    page.set_rotation(rotation)
-    _, markers = split_tiles(page, page.get_drawings(extended=True), fitz)
-    regions = list(vector_regions(markers[0]["tile"], page.rect * page.derotation_matrix))
+    regions = list(vector_regions(marker["tile"], marker["sheet"]))
     outlines = []
     for color, rings in regions:
         assert tuple(color) == (0, 0, 0)
@@ -69,10 +57,73 @@ def test_repeated_native_ink_matches_original_with_hole_and_later_cover(rotation
     page.set_rotation(0)
     pix = page.get_pixmap(colorspace=fitz.csGRAY)
     for x in range(5, 112):
-        for y in range(14, 90, 3):
+        for y in range(14, 96, stride):
             expected = pix.pixel(x, y)[0] < 128
             actual = any(shape.contains(QtCore.QPointF(x + 0.5, y + 0.5)) for shape in outlines)
             assert actual == expected, (rotation, x, y)
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+@pytest.mark.parametrize("art", [
+    b"0 0 0 rg 2 0 4 12 re f",
+    # A clip in definition space does not intersect the page target until repeated.
+    b"q 2 0 4 12 re W n 0 g 0 0 12 12 re f Q",
+    # Saved clipping paths change between paints. Only the first has a cutout.
+    b"q 2 0 4 12 re 3 4 2 5 re W* n 0 g 0 0 12 12 re f Q 0 g 8 1 2 9 re f",
+])
+def test_repeated_native_ink_matches_original_with_hole_and_later_cover(rotation, art):
+    with sample(art) as doc:
+        page = doc[0]
+        page.set_rotation(rotation)
+        _, markers = split_tiles(page, page.get_drawings(extended=True), fitz)
+        check_ink(page, markers[0], rotation)
+
+
+@pytest.mark.parametrize("rotation,inner_clip", [(0, b""), (90, b""), (0, b"15 30 30 50 re W n ")])
+def test_text_clipped_cover_cuts_only_the_letter_and_keeps_its_counter(rotation, inner_clip):
+    from PDFVectorImporter.src.PDFClippedStrokes import page_drawings
+
+    with sample() as doc:
+        page = doc[0]
+        page.insert_font(fontname="helv")
+        doc.update_stream(page.get_contents()[0],
+                          b"/Pattern cs /Test scn 0 0 112 80 re f "
+                          b"q BT /helv 40 Tf 7 Tr 10 40 Td (D) Tj ET "
+                          + inner_clip + b"1 g 0 0 128 96 re f Q")
+        page.set_rotation(rotation)
+        rows = page_drawings(page, fitz, pytest.fail)
+        marker, fill = rows
+        # The white fill itself must not reappear as the preceding tile's
+        # rectangular clip on top of correctly trimmed hatch geometry.
+        assert fill["bcs_compound_clip_fill"] and fill["even_odd"]
+        if not inner_clip:
+            assert not rows.clip_fill_issues
+            assert any(item[0] == "c" for item in fill["items"])
+        else:
+            assert fill["rect"].x0 == 15
+        assert 0 < fill["rect"].width < 30
+        check_ink(page, marker, rotation, stride=1)
+
+
+def test_missing_glyph_outline_never_authorizes_an_unclipped_cover(monkeypatch):
+    from PDFVectorImporter.src import PDFTilingPatterns
+    from PDFVectorImporter.src.PDFClippedStrokes import page_drawings
+
+    def unavailable(*args):
+        raise ValueError("font has no outline")
+
+    monkeypatch.setattr(PDFTilingPatterns, "_text_clip_items", unavailable)
+    with sample() as doc:
+        page = doc[0]
+        page.insert_font(fontname="helv")
+        doc.update_stream(page.get_contents()[0],
+                          b"/Pattern cs /Test scn 0 0 112 80 re f "
+                          b"q BT /helv 40 Tf 7 Tr 10 40 Td (D) Tj ET 1 g 0 0 128 96 re f Q")
+        rows = page_drawings(page, fitz, pytest.fail)
+        marker, = rows
+        assert marker["tile"]["covers"] == []
+        issue, = rows.clip_fill_issues
+        assert issue["dropped"] and issue["severity"] == "warning"
 
 
 @pytest.mark.parametrize("shape", [b"10 10 m 90 10 l S", b"10 10 50 40 re S"])

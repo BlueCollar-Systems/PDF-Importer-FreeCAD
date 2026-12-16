@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import math
 
+from pdfcadcore.drawing_clips import _path_bounds
+
 
 def _has_patterns(page):
     doc = page.parent
@@ -27,6 +29,50 @@ def _has_patterns(page):
     return False
 
 
+def _text_clip_items(text, ctm, fitz):
+    """Copy glyph outlines while the device callback owns the font and spans."""
+    api = fitz.mupdf
+    items = []
+
+    class Outline(api.FzPathWalker2):
+        def moveto(self, ctx, x, y):
+            self.start = self.point = fitz.Point(x, y)
+
+        def lineto(self, ctx, x, y):
+            end = fitz.Point(x, y)
+            items.append(("l", self.point, end))
+            self.point = end
+
+        def curveto(self, ctx, x1, y1, x2, y2, x3, y3):
+            end = fitz.Point(x3, y3)
+            items.append(("c", self.point, fitz.Point(x1, y1), fitz.Point(x2, y2), end))
+            self.point = end
+
+        def closepath(self, ctx):
+            if self.point != self.start:
+                self.lineto(ctx, *self.start)
+
+    walker = Outline()
+    for method in ("moveto", "lineto", "curveto", "closepath"):
+        getattr(walker, "use_virtual_" + method)()
+    raw = text.head
+    while raw:
+        span = api.FzTextSpan(raw)
+        for index in range(raw.len):
+            glyph = span.items(index)
+            if glyph.gid < 0:  # extra Unicode mapping, no additional glyph
+                continue
+            matrix = span.trm()
+            matrix.e, matrix.f = glyph.x, glyph.y
+            path = api.fz_outline_glyph(span.font(), glyph.gid, api.fz_concat(matrix, api.FzMatrix(ctm)))
+            if not path.m_internal:
+                raise ValueError("missing text clip outline")
+            # MuPDF uses the opaque argument to dispatch to this Python walker.
+            path.fz_walk_path(walker, walker.m_internal)
+        raw = raw.next
+    return items
+
+
 def _tile_ranges(page, fitz):
     api = fitz.mupdf
 
@@ -34,8 +80,15 @@ def _tile_ranges(page, fitz):
         def count(self, *args):
             self.order += 1
 
-        fill_path = stroke_path = fill_text = stroke_text = ignore_text = count
+        stroke_path = fill_text = stroke_text = ignore_text = count
         fill_shade = fill_image = fill_image_mask = count
+
+        def fill_path(self, *args):
+            if self.tiles and not self.depth:
+                missing = [s for s in self.scopes if s is not True]
+                if missing:
+                    self.fill_clips[self.order] = missing
+            self.order += 1
 
         def push_scope(self, *args):
             self.scopes.append(True)
@@ -49,9 +102,22 @@ def _tile_ranges(page, fitz):
         def unknown_clip(self, *args):
             if self.depth:
                 self.tiles[-1]["error"] = "mask or non-path clip inside pattern"
-            self.scopes.append(False)
+            self.scopes.append(dict(type="clip", level=len(self.scopes), items=[]))
 
-        clip_text = clip_stroke_text = clip_stroke_path = clip_image_mask = begin_mask = unknown_clip
+        clip_stroke_text = clip_stroke_path = clip_image_mask = begin_mask = unknown_clip
+
+        def clip_text(self, ctx, text, ctm, scissor):
+            self.unknown_clip()
+            if self.depth or not self.tiles:
+                return
+            try:
+                items = _text_clip_items(text, ctm, fitz)
+                if _path_bounds(items):
+                    self.scopes[-1].update(items=items, even_odd=False)
+            except Exception:
+                # Keep the empty, unverified clip. Never substitute a sibling
+                # path or the unmasked fill when a font lacks vector outlines.
+                return
 
         def begin_tile(self, ctx, area, view, xstep, ystep, ctm, *identifiers):
             if self.depth == 0:
@@ -61,7 +127,7 @@ def _tile_ranges(page, fitz):
                     view=(view.x0, view.y0, view.x1, view.y1), step=(xstep, ystep),
                     matrix=tuple(getattr(ctm, key) for key in "abcdef"),
                 ))
-                if not all(self.scopes):
+                if any(s is not True for s in self.scopes):
                     self.tiles[-1]["error"] = "pattern uses a mask or non-path clip"
                 elif (abs(xstep) < view.x1 - view.x0 or abs(ystep) < view.y1 - view.y0):
                     self.tiles[-1]["error"] = "overlapping pattern cells"
@@ -81,6 +147,7 @@ def _tile_ranges(page, fitz):
 
     device = Tiles()
     device.tiles, device.order, device.depth, device.scopes = [], 0, 0, []
+    device.fill_clips = {}
     for name in ("fill_path stroke_path fill_text stroke_text ignore_text fill_shade "
                  "fill_image fill_image_mask begin_tile end_tile clip_path pop_clip "
                  "clip_text clip_stroke_text clip_stroke_path clip_image_mask begin_mask "
@@ -92,14 +159,32 @@ def _tile_ranges(page, fitz):
         api.fz_close_device(device)
     if device.depth or device.scopes or device.order != len(page.get_bboxlog()):
         raise ValueError("source paint order could not be verified")
-    return device.tiles
+    return device.tiles, device.fill_clips
+
+
+def _restore_fill_clips(stack, missing, regular, fitz):
+    """Reinsert omitted clip levels and repair descendant scissor bounds."""
+    first = missing[0]["level"]
+    scopes = {r["level"]: r for r in stack}
+    scopes.update((r["level"], r) for r in missing)
+    restored = []
+    for level, row in sorted(scopes.items()):
+        if level >= first:
+            # The extracted scissor can still be intersected with a stale
+            # sibling. Each active path is intersected separately downstream.
+            if row["type"] == "clip" and row["items"]:
+                bounds = _path_bounds(row["items"])
+                row = dict(row, scissor=fitz.Rect(bounds) if bounds else None)
+            regular.append(row)
+        restored.append(row)
+    return restored
 
 
 def split_tiles(page, rows, fitz):
     """Separate definition art from ordinary paths before applying page clipping."""
     if not _has_patterns(page):
         return rows, []
-    tiles = _tile_ranges(page, fitz)
+    tiles, fill_clips = _tile_ranges(page, fitz)
     if not tiles:
         return rows, []
     sheet = page.rect * page.derotation_matrix
@@ -116,6 +201,11 @@ def split_tiles(page, rows, fitz):
             stack.append(row)
         seq = row.get("seqno")
         if seq is not None:
+            # get_drawings increments the level for text/mask clips but emits
+            # no row. A previous, already popped path can occupy that level.
+            # Restore the actual scope for both subtraction and the fill itself.
+            if seq in fill_clips:
+                stack = _restore_fill_clips(stack, fill_clips[seq], regular, fitz)
             while index < len(tiles) and seq >= tiles[index]["end"]:
                 if tiles[index].get("scope"):
                     completed.append(tiles[index])
@@ -132,7 +222,8 @@ def split_tiles(page, rows, fitz):
                     tile["error"] = "unverified clipping scope in pattern"
                 tile["paints"].append(dict(row, cell_scope=local))
                 continue
-            if row.get("fill") is not None and row.get("fill_opacity") == 1 and not row.get("layer"):
+            if (row.get("fill") is not None and row.get("fill_opacity") == 1 and not row.get("layer")
+                    and len(stack) == level and all(s["items"] for s in fill_clips.get(seq, ()))):
                 for tile in completed:
                     region = next((s["scissor"] for s in reversed(tile["scope"]) if s.get("scissor")), sheet)
                     if region.intersects(row["rect"]):
@@ -144,6 +235,9 @@ def split_tiles(page, rows, fitz):
         if (sum(len(r["type"]) for r in paints) != tile["end"] - tile["start"] or
                 not paints or any(r["type"] not in ("s", "f", "fs") for r in paints)):
             tile["error"] = "pattern contains non-path paint"
+        elif any("s" in p["type"] and (p.get("stroke_opacity") != 1 or p.get("dashes") != "[] 0")
+                 for p in paints):
+            tile.setdefault("error", "translucent or dashed pattern pen")
         markers.append(dict(type="tiling", seqno=tile["start"], tile=tile, items=[], sheet=sheet,
                             layer=paints[0].get("layer") if paints else None,
                             rect=next((r["scissor"] for r in reversed(scopes) if r.get("scissor")), sheet)))
@@ -212,8 +306,6 @@ def _cell_paints(tile, qt, gui):
                 raise ValueError("translucent pattern fill")
             paints.append((row["fill"], path.intersected(window)))
         if "s" in row["type"]:
-            if row.get("stroke_opacity") != 1 or row.get("dashes") != "[] 0":
-                raise ValueError("translucent or dashed pattern pen")
             if (not math.isclose(a*a+b*b, c*c+d*d, rel_tol=1e-5) or
                     abs(a*c+b*d) > 1e-5 * (a*a+b*b)):
                 raise ValueError("nonuniform pattern pen transform")

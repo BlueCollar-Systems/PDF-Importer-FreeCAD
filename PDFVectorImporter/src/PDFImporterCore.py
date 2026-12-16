@@ -410,7 +410,7 @@ def _rect_area(obj) -> Optional[float]:
 
 
 def _sparse_page_needs_raster(drawings, n_images):
-    """A single tile marker can represent thousands of editable hatch faces."""
+    """Select obvious scans first. A tile still has to survive host conversion."""
     for row in drawings:
         if row.get("type") == "tiling" and not row["tile"].get("error"):
             return False
@@ -13309,6 +13309,7 @@ def _add_tiling_pattern(row, fc_doc, parent_for, opts, page_num, page_h, scale):
             obj = fc_doc.addObject("Part::Feature", "PDF_TilingPattern")
             created.append(obj)
             obj.Shape = Part.makeCompound(shapes)
+            _require_valid_drawing_shape(obj.Shape, "stored tiling pattern")
             obj.addProperty("App::PropertyInteger", "PDFPatternPaintOrder", "PDF Source")
             obj.PDFPatternPaintOrder = row["seqno"]
             obj.Label = "PDF tiling pattern %d" % row["seqno"]
@@ -13317,7 +13318,8 @@ def _add_tiling_pattern(row, fc_doc, parent_for, opts, page_num, page_h, scale):
             group = parent_for(color, row["layer"])
             if group is not fc_doc:
                 group.addObject(obj)
-    except (ArithmeticError, AttributeError, ImportError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+    except (ArithmeticError, AttributeError, DrawingGeometryFailure, ImportError, IndexError,
+            KeyError, RuntimeError, TypeError, ValueError) as exc:
         for obj in created:
             fc_doc.removeObject(obj.Name)
         _record_degraded_geometry_item(opts, {
@@ -13552,6 +13554,7 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
     # ── Determine effective import mode ──
     effective_mode = opts.import_mode
     n_text_blocks = 0
+    sparse_patterns = []
     if effective_mode == "auto":
         # Auto-detect: profile the page content to choose best mode
         _progress_update(2, "Analyzing page content...", "analysis")
@@ -13600,6 +13603,9 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
 
         _flood_reason = ""  # human-readable explanation for the log
 
+        if n_drawings < 5 and n_text_blocks == 0 and opts.hatch_mode != "skip":
+            sparse_patterns = [row for row in drawings if row.get("type") == "tiling"]
+
         # A sparse sheet with unresolvable clipping still needs the scanned
         # fallback, even if a stray outline survived the extraction.
         if (n_drawings < 5 and n_text_blocks == 0
@@ -13607,6 +13613,10 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
             # Scanned / pure raster page — no usable vector content
             effective_mode = "raster"
             _flood_reason = "scanned/raster page (no usable vector content)"
+            if sparse_patterns:
+                reason = next((r["tile"]["error"] for r in sparse_patterns if r["tile"].get("error")), None)
+                if reason:
+                    _flood_reason = f"no usable vector content (tiling pattern: {reason})"
 
         elif n_drawings < 5 and n_text_blocks > 0:
             # Text-only or text-dominant page. Preserve editable text; if a
@@ -14988,13 +14998,6 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                 "examples": [],
                 "attempts": [verified_attempt],
             }
-        obj_count += int(
-            text_entity_info.get(
-                "host_entity_count",
-                text_entity_info.get("count", 0),
-            )
-            or 0
-        )
         _progress_update(
             89,
             "Rendering %s (%d source items)..."
@@ -15078,6 +15081,23 @@ def _import_pdf_page_inner(pdf_doc, pdf_path, page_num, opts, fc_doc):
                      f"Hatching group (hidden)")
         except (RuntimeError, ValueError, TypeError, AttributeError, IndexError) as e:
             _warn(f"Hatch group creation failed: {e}")
+
+    # A marker is only a candidate. Clipping can yield no rings and the host
+    # can reject a valid-looking cell. Check after both hatch delivery paths,
+    # before counting text or placing embedded images. Reuse the page image
+    # if the no-source-text fallback already placed one.
+    if sparse_patterns and not obj_count:
+        opts.auto_resolved_mode = "raster"
+        opts.auto_reason = "sparse page produced no editable tiling pattern or other geometry"
+        _record_raster_page(opts, opts.auto_reason)
+        if not placed_full_page_raster_background:
+            _import_page_as_raster(
+                pdf_doc, page, page_num, page_h, opts, scale, top_group or fc_doc, fc_doc)
+            placed_full_page_raster_background = True
+            obj_count += 1
+
+    if text_entity_info:
+        obj_count += int(text_entity_info.get("host_entity_count", text_entity_info.get("count", 0)) or 0)
 
     # ── Embedded images (one verified ImagePlane per image instance) ──
     if not opts.ignore_images and not placed_full_page_raster_background:

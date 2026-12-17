@@ -172,6 +172,51 @@ def test_page_without_vectors_retains_explicit_scanned_page_fallback(host, monke
     assert raster_calls == [True] and opts.raster_page_count == 1
     assert not document.named("Wire")
 
+
+@pytest.mark.parametrize("outcome", ["dash", "empty", "rejected", "invalid", "text_fallback", "delivered"])
+@pytest.mark.parametrize("hatch_mode", ["import", "group"])
+def test_auto_sparse_pattern_requires_actual_geometry(host, monkeypatch, outcome, hatch_mode):
+    from test_tiling_patterns import sample, split_tiles
+
+    if outcome != "dash":
+        pytest.importorskip("PySide6")
+    art = {
+        "dash": b"0 G [2 2] 0 d 1 w 0 1 m 8 7 l S",
+        "empty": b"0 g 14 0 4 12 re f",  # entirely outside the cell
+    }.get(outcome, b"0 g 2 0 4 12 re f")
+    with sample(art) as pdf:
+        page = pdf[0]
+        pdf.update_stream(page.get_contents()[0], b"/Pattern cs /Test scn 0 0 112 80 re f")
+        _, markers = split_tiles(page, page.get_drawings(extended=True), core.fitz)
+        assert len(markers) == 1
+        assert core._sparse_page_needs_raster(markers, 0) == (outcome == "dash")
+
+    def polygon(points):
+        if outcome in ("rejected", "text_fallback"):
+            raise RuntimeError("host refused this polygon")
+        return fixture.Wire([("l", (a, b)) for a, b in zip(points, points[1:], strict=False)])
+
+    monkeypatch.setattr(core.Part, "makePolygon", polygon, raising=False)
+    if outcome == "invalid":
+        monkeypatch.setattr(fixture.Compound, "isValid", lambda self: False)
+    if outcome == "text_fallback":
+        monkeypatch.setattr(core, "_render_canonical_text_items", lambda **kw: {"source_item_count": 0})
+    rastered = []
+    monkeypatch.setattr(core, "_import_page_as_raster",
+                        lambda *args, **kwargs: rastered.append(args[2]) or {"created_entity_ids": ["raster"]})
+    opts = fixture.options(import_mode="auto", hatch_mode=hatch_mode, import_text=outcome == "text_fallback")
+    document, opts, _group = fixture.import_page(markers, opts)
+    patterns = document.named("PDF_TilingPattern")
+    if outcome == "delivered":
+        assert not rastered and opts.raster_page_count == 0
+        assert opts.auto_resolved_mode == "vector"
+        assert len(patterns) == 1 and patterns[0].Shape.isValid()
+    else:
+        assert rastered == [1] and opts.raster_page_count == 1
+        assert opts.auto_resolved_mode == "raster" and not patterns
+        assert "tiling pattern" in opts.raster_fallback_reasons[0]
+
+
 def test_disconnected_source_strokes_keep_separate_editable_wires_without_degrading(host, monkeypatch):
     styles = []
     monkeypatch.setattr(core, "_apply_style", lambda obj, stroke, fill, width, dashes, opts, **_kw:

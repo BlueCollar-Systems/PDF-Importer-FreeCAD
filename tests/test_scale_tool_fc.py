@@ -224,6 +224,19 @@ def _extent(pic):
     ("2 FT", 609.6),
     ('0/4"', 0.0),
     ("  406.4 mm  ", 406.4),
+    # The same spellings as Tag Logic and Steel Logic
+    ("10''", 254.0),
+    ("10ft - 6 1/2 in", 126.5 * 25.4),
+    ("10 ft. 6 1/2 in.", 126.5 * 25.4),
+    ("10'-6-1/2\"", 126.5 * 25.4),
+    ("10\u2032-6\u00bd\u2033", 126.5 * 25.4),
+    ("3-1/2\"", 88.9),
+    (".5 in", 12.7),
+    (".5mm", 0.5),
+    ("3,200 mm", 3200.0),
+    ("25,4 mm", 25.4),
+    ("3 m 200 mm", 3200.0),
+    ("10ft-18in", 138 * 25.4),
 ])
 def test_parse_dimension_mm(tool, text, expected_mm):
     assert tool.parse_dimension_mm(text) == pytest.approx(expected_mm)
@@ -252,13 +265,20 @@ def test_parse_dimension_mm_rejects_zero_denominator_with_value_error(tool, text
     "1/2 xyz",
     "1 1/2 bar",
     "120 px",
-    "10''",
     '10""',
     '3/4"in',
     '1 1/2in"',
 ])
 def test_parse_dimension_mm_rejects_unknown_units(tool, text):
     with pytest.raises(ValueError, match="Unknown unit"):
+        tool.parse_dimension_mm(text)
+
+
+@pytest.mark.parametrize("text", [
+    "61/2\"", "10'-61/2\"", "6 4/2\"", "10' - 18\"", "10.5'-6\"", "1,250 cm", "10ft2",
+])
+def test_parse_dimension_mm_refuses_text_with_two_meanings(tool, text):
+    with pytest.raises(ValueError):
         tool.parse_dimension_mm(text)
 
 
@@ -286,6 +306,9 @@ def test_parse_dimension_mm_rejects_invalid_strings(tool, text):
     ("1/4\u201d=1\u2019-0\u201d", 48.0),
     ("2", 2.0),
     ("0.5", 0.5),
+    ('\u00bd"=1\'-0"', 24.0),
+    ('1/4"=12"', 48.0),
+    ("1/4in = 1ft", 48.0),
 ])
 def test_parse_drawing_scale(tool, text, factor):
     assert tool.parse_drawing_scale(text) == pytest.approx(factor)

@@ -16,11 +16,22 @@ from PDFVectorImporter.pdfcadcore.auto_mode import classify_page_content  # noqa
 from PDFVectorImporter.pdfcadcore.document_profiler import suggest_import_mode  # noqa: E402
 from PDFImporterCore import (  # noqa: E402
     _looks_like_fill_art_flood,
+    _sparse_page_needs_raster,
     _vector_group_stats,
 )
 
 
 class TestAutoModeStats(unittest.TestCase):
+    def test_sparse_vector_ink_is_not_a_scan(self):
+        pattern = {"type": "tiling", "tile": {"paints": [{"type": "f"}]}}
+        pen = {"type": "s", "items": [("l", (1, 2), (3, 4))]}
+        self.assertFalse(_sparse_page_needs_raster([pattern], 0))
+        self.assertFalse(_sparse_page_needs_raster([pattern], 1))
+        self.assertFalse(_sparse_page_needs_raster([pen], 0))
+        self.assertTrue(_sparse_page_needs_raster([pen], 1))
+        self.assertTrue(_sparse_page_needs_raster([], 1))
+        self.assertTrue(_sparse_page_needs_raster([{"type": "tiling", "tile": {"error": "mask"}}], 0))
+
     def test_empty_drawings(self) -> None:
         stats = _vector_group_stats([])
         self.assertEqual(stats["stroke_ratio"], 0.0)

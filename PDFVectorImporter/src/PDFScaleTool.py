@@ -42,151 +42,34 @@ except ImportError:
     except ImportError:
         QtWidgets = QtCore = QtGui = None
 
+from pdfcadcore.length_reader import NOT_ONE_LENGTH, plain_marks, read_bare, read_length
+
 
 # ──────────────────────────────────────────────────────────────────────
 # Unit parsing — proper sequential parser, not one monster regex
 # ──────────────────────────────────────────────────────────────────────
-_UNIT_MM = {
-    "mm": 1.0, "millimeter": 1.0, "millimeters": 1.0, "millimetre": 1.0,
-    "cm": 10.0, "centimeter": 10.0, "centimeters": 10.0,
-    "m": 1000.0, "meter": 1000.0, "meters": 1000.0, "metre": 1000.0, "metres": 1000.0,
-    "in": 25.4, "inch": 25.4, "inches": 25.4,
-    "ft": 304.8, "foot": 304.8, "feet": 304.8,
-    "yd": 914.4, "yard": 914.4, "yards": 914.4,
-}
-
-# Step 1: Feet-inches compound patterns
-_RE_FT_IN = re.compile(
-    r"""^\s*(\d+(?:\.\d+)?)\s*(?:'|ft|feet)\s*[-–]?\s*
-        (\d+(?:\.\d+)?)?\s*
-        (?:(\d+)\s*/\s*(\d+))?\s*
-        (?:"|in|inch|inches)?\s*$""",
-    re.VERBOSE | re.IGNORECASE)
-
-# Step 2: Mixed number + unit:  "1 1/2 in"  "3 3/4 ft"
-_RE_MIXED = re.compile(
-    r"""^\s*(\d+(?:\.\d+)?)\s+(\d+)\s*/\s*(\d+)\s*
-        ([a-zA-Z"']+)?\s*$""",
-    re.VERBOSE)
-
-# Step 3: Fraction + unit:  "1/2 in"  "3/8"
-_RE_FRAC = re.compile(
-    r"""^\s*(\d+)\s*/\s*(\d+)\s*
-        ([a-zA-Z"']+)?\s*$""",
-    re.VERBOSE)
-
-# Step 4: Decimal + unit:  "406.4 mm"  "4.92 in"  "120"
-_RE_DECIMAL = re.compile(
-    r"""^\s*(\d+(?:\.\d+)?)\s*
-        ([a-zA-Z"']+)?\s*$""",
-    re.VERBOSE)
-
-# Step 5: Feet-inches with dash shorthand:  "1'-4"  "5'-6 1/2"
-_RE_FT_DASH = re.compile(
-    r"""^\s*(\d+(?:\.\d+)?)\s*'\s*-?\s*
-        (\d+(?:\.\d+)?)\s*
-        (?:(\d+)\s*/\s*(\d+))?\s*
-        "?\s*$""",
-    re.VERBOSE)
-
-
-def _parse_fraction(num_str: str, den_str: str) -> float:
-    """Parse numerator/denominator strings into a float, rejecting zero denominators."""
-    den = int(den_str)
-    if den == 0:
-        raise ValueError(f"Zero denominator in fraction: '{num_str}/{den_str}'")
-    return int(num_str) / den
-
-
-def _unit_factor_mm(raw_unit: str) -> float:
-    """Resolve a unit suffix (or empty string for bare mm) to its mm multiplier."""
-    token = (raw_unit or "").strip()
-    if not token:
-        return 1.0
-    if token == "'":
-        return 304.8
-    if token == '"':
-        return 25.4
-    factor = _UNIT_MM.get(token.lower())
-    if factor is None:
-        raise ValueError(f"Unknown unit: '{token}'")
-    return factor
-
-
 def parse_dimension_mm(text: str) -> float:
-    """Parse a dimension string into millimeters.
+    """Parse a typed dimension into millimeters.
 
-    Parse order (most specific first):
-      1. Feet-inches compound:  5'-6"  5' 6 1/2"  5ft 6in
-      2. Feet-dash shorthand:   1'-4   5'-6 1/2
-      3. Mixed number + unit:   1 1/2 in   1 1/2"   3 3/4 ft   2 1/2'
-      4. Fraction + unit:       1/2 in   3/4"   1/2'   3/8
-      5. Decimal + unit:        406.4 mm   4.92 in   120
-      6. Bare number → mm
+    Every spelling that Tag Logic and Steel Logic read is read the same here:
+    5'-6"  5ft - 6 1/2in  5'-6-1/2"  3-1/2"  2.5 ft  3,200 mm  25,4 mm.
+    A number with no unit is millimeters. Text that could mean two lengths
+    raises ValueError with the reason.
     """
-    text = text.strip()
+    text = str(text or "").strip()
     if not text:
         raise ValueError("Empty dimension")
-
-    # Normalize curly quotes, primes, and dashes
-    text = (
-        text.replace('\u2019', "'")
-        .replace('\u2032', "'")
-        .replace('\u201C', '"')
-        .replace('\u201D', '"')
-        .replace('\u2033', '"')
-        .replace('\u2013', '-')
-        .replace('\u2014', '-')
-    )
-
-    # 1. Feet-inches compound:  5'-6"  5' 6 1/2"  5ft 6in
-    m = _RE_FT_IN.match(text)
-    if m:
-        ft = float(m.group(1))
-        inches = float(m.group(2) or 0)
-        if m.group(3) is not None and m.group(4) is not None:
-            inches += _parse_fraction(m.group(3), m.group(4))
-        return (ft * 12.0 + inches) * 25.4
-
-    # 2. Feet-dash shorthand:  1'-4   5'-6 1/2
-    m = _RE_FT_DASH.match(text)
-    if m:
-        ft = float(m.group(1))
-        inches = float(m.group(2))
-        if m.group(3) is not None and m.group(4) is not None:
-            inches += _parse_fraction(m.group(3), m.group(4))
-        return (ft * 12.0 + inches) * 25.4
-
-    # 3. Mixed number + unit:  1 1/2 in   1 1/2"   3 3/4 ft   2 1/2'
-    m = _RE_MIXED.match(text)
-    if m:
-        whole = float(m.group(1))
-        frac = _parse_fraction(m.group(2), m.group(3))
-        factor = _unit_factor_mm(m.group(4) or "")
-        return (whole + frac) * factor
-
-    # 4. Fraction + unit:  1/2 in   3/4"   1/2'   3/8
-    m = _RE_FRAC.match(text)
-    if m:
-        frac = _parse_fraction(m.group(1), m.group(2))
-        factor = _unit_factor_mm(m.group(3) or "")
-        return frac * factor
-
-    # 5. Decimal + unit:  406.4 mm   4.92 in   120
-    m = _RE_DECIMAL.match(text)
-    if m:
-        value = float(m.group(1))
-        factor = _unit_factor_mm(m.group(2) or "")
-        return value * factor
-
-    # 6. Bare number fallback → mm
-    try:
-        value = float(text)
-    except ValueError:
-        raise ValueError(f"Cannot parse dimension: '{text}'") from None
-    if not math.isfinite(value):
-        raise ValueError(f"Cannot parse dimension: '{text}'")
-    return value
+    reading = read_length(text)
+    if reading.ok:
+        return reading.inches * 25.4
+    bare = read_bare(text)
+    if bare.ok:
+        return bare.inches
+    unit = re.fullmatch(r"[\d\s./-]+([a-zA-Z\"'][^\d]*)", text)
+    if unit and reading.reason == NOT_ONE_LENGTH:
+        raise ValueError(f"Unknown unit: '{unit.group(1)}'")
+    reason = reading.reason if bare.reason == NOT_ONE_LENGTH else bare.reason
+    raise ValueError(f"'{text}'. {reason}")
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -206,36 +89,18 @@ _SCALE_HELP = (
     "or a number like 2 to double the size."
 )
 
-# 3   0.25   1/4   1-1/2   1 1/2
-_AMOUNT = r"(?:\d+(?:\.\d+)?(?:\s*[-\s]\s*\d+\s*/\s*\d+)?|\d+\s*/\s*\d+|\.\d+)"
 _RE_RATIO = re.compile(r"^\s*(\d*\.?\d+)\s*:\s*(\d*\.?\d+)\s*$")
-_RE_ARCH = re.compile(
-    r"^\s*(?P<paper>" + _AMOUNT + r")\s*(?:\"|in\b|inch(?:es)?\b)\s*=\s*"
-    r"(?P<feet>\d+(?:\.\d+)?)\s*(?:'|ft\b|feet\b|foot\b)\s*"
-    r"(?:-?\s*(?P<inches>" + _AMOUNT + r")\s*(?:\"|in\b|inch(?:es)?\b)?)?\s*$",
-    re.IGNORECASE)
 
 
-def _parse_amount(text: str) -> float:
-    """'3', '0.25', '1/4', '1-1/2' or '1 1/2' -> a number."""
-    text = text.strip()
-    mixed = re.fullmatch(r"(\d+(?:\.\d+)?)\s*[-\s]\s*(\d+)\s*/\s*(\d+)", text)
-    if mixed:
-        return float(mixed.group(1)) + int(mixed.group(2)) / int(mixed.group(3))
-    frac = re.fullmatch(r"(\d+)\s*/\s*(\d+)", text)
-    if frac:
-        return int(frac.group(1)) / int(frac.group(2))
-    return float(text)
-
-
-def _plain_scale_text(text: str) -> str:
-    """Straighten curly quotes/primes and long dashes typed or pasted in."""
-    t = str(text or "").strip()
-    for curly, plain in (("\u2019", "'"), ("\u2032", "'"), ("\u201d", '"'),
-                         ("\u2033", '"'), ("\u201c", '"'), ("\u2013", "-"),
-                         ("\u2014", "-")):
-        t = t.replace(curly, plain)
-    return t
+def _arch_factor(text: str):
+    """1/4"=1'-0" -> 48. None when the text is not paper = real."""
+    sides = text.split("=")
+    if len(sides) != 2:
+        return None
+    paper, real = read_length(sides[0]), read_length(sides[1])
+    if not paper.ok or not real.ok or paper.inches <= 0:
+        return None
+    return real.inches / paper.inches
 
 
 def parse_drawing_scale(text: str) -> float:
@@ -246,22 +111,17 @@ def parse_drawing_scale(text: str) -> float:
     Zero, negative or unreadable entries raise ValueError in plain words.
     """
     raw = str(text or "")
-    t = _plain_scale_text(raw)
+    t = plain_marks(raw)
     factor = None
     try:
         ratio = _RE_RATIO.match(t)
-        arch = _RE_ARCH.match(t)
+        arch = _arch_factor(t)
         if ratio:
             paper, real = float(ratio.group(1)), float(ratio.group(2))
             if paper > 0 and real > 0:
                 factor = real / paper
-        elif arch:
-            paper_in = _parse_amount(arch.group("paper"))
-            real_in = float(arch.group("feet")) * 12.0
-            if arch.group("inches"):
-                real_in += _parse_amount(arch.group("inches"))
-            if paper_in > 0 and real_in > 0:
-                factor = real_in / paper_in
+        elif arch is not None:
+            factor = arch
         elif re.fullmatch(r"\d*\.?\d+", t):
             factor = float(t)
     except (ValueError, ZeroDivisionError):
@@ -274,8 +134,8 @@ def parse_drawing_scale(text: str) -> float:
 def quick_scale_question(text: str, factor: float) -> str:
     """The plain-English confirmation shown before Quick Scale changes anything."""
     label = str(text or "").strip()
-    plain = _plain_scale_text(label)
-    is_scale = bool(_RE_RATIO.match(plain) or _RE_ARCH.match(plain))
+    plain = plain_marks(label)
+    is_scale = bool(_RE_RATIO.match(plain)) or _arch_factor(plain) is not None
     if factor > 1:
         how = f"Enlarge the drawing {factor:g}x"
     else:
